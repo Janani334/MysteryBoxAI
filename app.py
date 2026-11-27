@@ -4,6 +4,7 @@ import json
 import re
 import requests
 import streamlit as st
+import database as db
 import streamlit.components.v1 as components
 
 
@@ -35,6 +36,8 @@ st.set_page_config(
 
 api_key = os.getenv("GOOGLE_API_KEY")
 
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip().lower()
+
 
 if not api_key:
     st.error("Gemini API key not found. Please check your .env file.")
@@ -47,6 +50,174 @@ llm = ChatGoogleGenerativeAI(
     temperature=0.8
 )
 
+
+# ---------------- USER AUTHENTICATION ----------------
+
+if "current_user" not in st.session_state:
+    st.session_state.current_user = None
+
+
+def load_user_progress(username):
+    progress = db.load_player_progress(username)
+
+    if progress:
+        (
+            hearts, xp, coins, level,
+            correct, wrong, hints_used, last_heart
+        ) = progress
+
+        st.session_state.hearts = hearts
+        st.session_state.xp = xp
+        st.session_state.coins = coins
+        st.session_state.level = level
+        st.session_state.correct = correct
+        st.session_state.wrong = wrong
+        st.session_state.hints_used = hints_used
+
+        st.session_state.last_heart_lost = (
+            datetime.fromisoformat(last_heart)
+            if last_heart else None
+        )
+
+
+if not st.session_state.current_user:
+
+    st.title("🕵️ Welcome to MysteryBox AI")
+    st.subheader("Your detective journey starts here!")
+
+    login_tab, signup_tab = st.tabs([
+        "🔐 Login",
+        "📝 Create Account"
+    ])
+
+    with login_tab:
+
+        with st.form("login_form"):
+
+            login_id = st.text_input(
+                "Gmail or Username"
+            )
+
+            login_password = st.text_input(
+                "Password",
+                type="password"
+            )
+
+            login_button = st.form_submit_button(
+                "LOGIN",
+                use_container_width=True
+            )
+
+        if login_button:
+
+            username = db.authenticate_player(
+                login_id,
+                login_password
+            )
+
+            if username:
+
+                db.record_login(username)
+
+                st.session_state.current_user = username
+
+                load_user_progress(username)
+
+                db.record_login(username)
+
+                st.success("Login successful!")
+                st.rerun()
+
+            else:
+                st.error("Invalid Gmail/username or password.")
+
+    with signup_tab:
+
+        st.markdown("### 📝 Create Your Detective Account")
+
+        with st.form("signup_form"):
+
+            new_email = st.text_input(
+                "Gmail Address",
+                placeholder="example@gmail.com"
+            )
+
+            new_username = st.text_input(
+                "Choose Username"
+            )
+
+            new_password = st.text_input(
+                "Create Password",
+                type="password"
+            )
+
+            confirm_password = st.text_input(
+                "Confirm Password",
+                type="password"
+            )
+
+            with st.expander("📜 Terms and Conditions"):
+
+                st.markdown("""
+                **MysteryBox AI – Terms and Conditions**
+
+                1. Users must provide accurate account information.
+                2. Users are responsible for keeping their passwords secure.
+                3. Do not share harmful, illegal, or inappropriate content.
+                4. Game progress and account details are stored to
+                   provide a continuous gaming experience.
+                5. Ratings and reviews should be honest and respectful.
+                6. Do not attempt to access another user's account.
+                7. The application may be updated to improve its features.
+                8. By using MysteryBox AI, users agree to these terms.
+                """)
+
+            accepted_terms = st.checkbox(
+                "I have read and accept the Terms and Conditions."
+            )
+
+            signup_button = st.form_submit_button(
+                "CREATE ACCOUNT",
+                use_container_width=True
+            )
+
+        if signup_button:
+
+            if not new_email.lower().endswith("@gmail.com"):
+                st.error("Please enter a valid Gmail address.")
+
+            elif not new_username.strip():
+                st.error("Please enter a username.")
+
+            elif len(new_password) < 8:
+                st.error("Password must contain at least 8 characters.")
+
+            elif new_password != confirm_password:
+                st.error("Passwords do not match.")
+
+            elif not accepted_terms:
+                st.error("Please accept the Terms and Conditions.")
+
+            else:
+
+                success, message = db.register_player(
+                    new_username,
+                    new_email,
+                    new_password
+                )
+
+                if success:
+
+                    db.accept_terms(new_username)
+
+                    st.success(
+                        "Account created! Please log in."
+                    )
+
+                else:
+                    st.error(message)
+
+    st.stop()
 
 # ---------------- CATEGORY SYSTEM ----------------
 
@@ -128,27 +299,47 @@ for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
+def save_current_progress():
+    username = st.session_state.get("current_user")
+
+    if not username:
+        return
+
+    last_heart = st.session_state.get("last_heart_lost")
+
+    db.save_player_progress(
+        username,
+        st.session_state.hearts,
+        st.session_state.xp,
+        st.session_state.coins,
+        st.session_state.level,
+        st.session_state.correct,
+        st.session_state.wrong,
+        st.session_state.hints_used,
+        last_heart.isoformat() if last_heart else None
+    )    
+
+
 
 # ---------------- HEART REGENERATION ----------------
 
 
 def update_hearts():
     last_lost = st.session_state.last_heart_lost
-
-
+    
     if last_lost is None:
         return
 
+    elapsed = datetime.now() - last_lost
 
-    now = datetime.now()
-    elapsed = now - last_lost
+
     recovered = int(elapsed.total_seconds() // 1800)
 
 
     if recovered > 0:
-        old_hearts = st.session_state.hearts
-        st.session_state.hearts = min(5, old_hearts + recovered)
-
+        st.session_state.hearts = min(
+            5, st.session_state.hearts + recovered
+        )
 
         if st.session_state.hearts >= 5:
             st.session_state.last_heart_lost = None
@@ -156,6 +347,8 @@ def update_hearts():
             st.session_state.last_heart_lost += timedelta(
                 minutes=30 * recovered
             )
+
+        save_current_progress()
 
 
 def lose_heart():
@@ -171,6 +364,8 @@ def lose_heart():
 
 
 def reward_player(correct):
+    update_hearts()
+
     if st.session_state.hearts <= 0:
         st.warning("No hearts remaining. Wait for regeneration.")
         return
@@ -186,6 +381,8 @@ def reward_player(correct):
         st.session_state.wrong += 1
         lose_heart()
         st.error("Incorrect! One heart lost.")
+
+    save_current_progress()
 
 
 # ---------------- AI GENERATION ----------------
@@ -1059,31 +1256,9 @@ html.mb-pointer-off .mb-ring {
   });
 })();
 """
+  
 
-
-
-# ---------- APPLY MAGIC POINTER SETTINGS ----------
-
-components.html(
-    "<script>"
-    "var d = window.parent.document;"
-    f"d.documentElement.classList.toggle("
-    "'mb-pointer-off', "
-    "{str(not magic_pointer_enabled).lower()}"
-    ");"
-    "if (!d.getElementById('mb-fx')) {"
-    "  var code = " + json.dumps(MAGIC_JS) + ";"
-    "  var s = d.createElement('script');"
-    "  s.id = 'mb-fx';"
-    "  s.textContent = code;"
-    "  d.body.appendChild(s);"
-    "}"
-    "</script>",
-    height=0
-)
-
-
-# ---------------- SIDEBAR ----------------
+ # ---------------- SIDEBAR ----------------
 
 
 update_hearts()
@@ -1092,8 +1267,7 @@ update_hearts()
 with st.sidebar:
     st.markdown("# 🕵️ MysteryBox AI")
     st.caption("THE DIGITAL DETECTIVE AGENCY")
-
-
+    
     st.divider()
 
     # ---------- BACKGROUND MUSIC SETTINGS ----------
@@ -1163,33 +1337,45 @@ with st.sidebar:
 
     st.divider()
 
+    menu_items = [
+        "🏠 Home",
+        "📁 Mystery Cases",
+        "🎮 Game Zone",
+        "💬 Detective Chat",
+        "🏆 My Dashboard"
+    ]
 
-    page = st.radio(
-        "INVESTIGATION MENU",
-        [
-            "🏠 Home",
-            "📁 Mystery Cases",
-            "🎮 Game Zone",
-            "💬 Detective Chat",
-            "🏆 My Dashboard"
-        ]
+    is_admin = (
+        bool(ADMIN_USERNAME)
+        and st.session_state.current_user.lower() == ADMIN_USERNAME
     )
 
+    if is_admin:
+        menu_items.append("🛡️ Admin Panel")
 
-    st.divider()
-
-
-    st.markdown("### ❤️ Detective Energy")
-    st.write("❤️ " * st.session_state.hearts +
-             "🖤 " * (5 - st.session_state.hearts))
+    page = st.radio("INVESTIGATION MENU", menu_items)
 
 
-    st.caption("One heart regenerates every 30 minutes.")
+    
+# ---------- APPLY MAGIC POINTER SETTINGS ----------
 
-
-    st.write(f"⭐ XP: {st.session_state.xp}")
-    st.write(f"🪙 Coins: {st.session_state.coins}")
-    st.write(f"🏅 Level: {st.session_state.level}")
+components.html(
+    "<script>"
+    "var d = window.parent.document;"
+    f"d.documentElement.classList.toggle("
+    "'mb-pointer-off', "
+    f"{str(not magic_pointer_enabled).lower()}"
+    ");"
+    "if (!d.getElementById('mb-fx')) {"
+    "  var code = " + json.dumps(MAGIC_JS) + ";"
+    "  var s = d.createElement('script');"
+    "  s.id = 'mb-fx';"
+    "  s.textContent = code;"
+    "  d.body.appendChild(s);"
+    "}"
+    "</script>",
+    height=0
+)
 
 
 # ---------------- HOME PAGE ----------------
@@ -1423,15 +1609,7 @@ Age group: {selected_age}
 Difficulty: {game_difficulty}
 
 
-# For Mixed Challenge, create these five question types in this order:
-# 1. mcq
-# 2. image
-# 3. find_difference
-# 4. riddle
-# 5. detective
 
-
-# # For other activities, create five questions of the selected activity.
 
 
 {type_rule}
@@ -1758,6 +1936,7 @@ Use this exact structure:
                         placeholder="Type your answer here..."
                     )
 
+                               
                 # ---------------- HINT ----------------
 
                 if st.button(
@@ -1767,9 +1946,11 @@ Use this exact structure:
                     if not st.session_state.game_hint_visible:
                         st.session_state.game_hint_visible = True
                         st.session_state.hints_used += 1
+                        save_current_progress()
 
                 if st.session_state.game_hint_visible:
                     st.info(f"💡 Hint: {q.get('hint', 'No hint available.')}")
+
 
                 # ---------------- SUBMIT ANSWER ----------------
 
@@ -1816,6 +1997,7 @@ Use this exact structure:
                             st.session_state.game_feedback = "incorrect"
                             st.session_state.wrong += 1
                             lose_heart()
+                        save_current_progress()
 
                         st.rerun()
 
@@ -1872,30 +2054,37 @@ Use this exact structure:
             "then click GENERATE CHALLENGE to begin!"
         )
 
+
 # ---------------- DETECTIVE CHAT ----------------
 
 
 elif page == "💬 Detective Chat":
 
-
+    
     st.title("💬 Ask the AI Detective")
 
 
     if not st.session_state.current_case:
-        st.info("Generate a mystery case first to begin investigating.")
+        st.warning(
+            "Generate a mystery case first in the Mystery Cases section."
+        )
+
     else:
-        st.markdown("### Your Current Investigation")
+        st.markdown("### 🔍 Your Current Investigation")
 
-
+        # Display previous messages
         for message in st.session_state.chat_history:
             with st.chat_message(message["role"]):
                 st.markdown(message["content"])
 
-
-        question = st.chat_input("Ask the detective about your clues...")
-
+        # Chat input
+        question = st.chat_input(
+            "Ask the detective about your clues..."
+        )
 
         if question:
+
+            # Save user question
             st.session_state.chat_history.append({
                 "role": "user",
                 "content": question
@@ -1907,39 +2096,48 @@ elif page == "💬 Detective Chat":
 
 
             with st.chat_message("assistant"):
-                with st.spinner("Examining the evidence..."):
 
 
-                    chat_prompt = f"""
-                    You are the MysteryBox AI detective assistant.
+                with st.spinner("🔍 Examining the evidence..."):
 
+                    try:
+                        chat_prompt = f"""
+You are the MysteryBox AI detective assistant.
 
-                    Current case:
-                    {st.session_state.current_case}
+CURRENT MYSTERY CASE:
+{st.session_state.current_case}
 
+PREVIOUS CONVERSATION:
+{st.session_state.chat_history[:-1]}
 
-                    Previous conversation:
-                    {st.session_state.chat_history[:-1]}
+PLAYER QUESTION:
+{question}
 
+INSTRUCTIONS:
+1. Answer based on the current mystery case.
+2. Explain clues clearly.
+3. Guide the player without immediately revealing the solution.
+4. Do not invent evidence or suspects.
+5. Reveal the final solution only if explicitly requested.
+6. Keep answers engaging and easy to understand.
+"""
 
-                    Player question:
-                    {question}
+                        answer = generate_content(chat_prompt)
 
+                        if not answer or not answer.strip():
+                            answer = "I couldn't generate a response. Please try again."
 
-                    Explain clues and guide the investigation.
-                    Do not reveal the final solution unless explicitly asked.
-                    Do not invent evidence.
-                    """
+                        st.markdown(answer)
 
+                        # Save assistant response
+                        st.session_state.chat_history.append({
+                            "role": "assistant",
+                            "content": answer
+                        })
 
-                    answer = generate_content(chat_prompt)
-                    st.markdown(answer)
+                    except Exception as e:
+                        st.error(f"Detective Chat Error: {e}")
 
-
-            st.session_state.chat_history.append({
-                "role": "assistant",
-                "content": answer
-            })
 
 
 # ---------------- DASHBOARD ----------------
@@ -1990,10 +2188,34 @@ elif page == "🏆 My Dashboard":
     st.write(f"Hints used: {st.session_state.hints_used}")
 
 
+# ---------------- ADMIN PANEL ----------------
+
+elif page == "🛡️ Admin Panel":
+
+    if not is_admin:
+        st.error("Access denied.")
+        st.stop()
+
+    st.title("🛡️ Admin Panel")
+
+    players_tab, history_tab = st.tabs(
+        ["👥 Players", "🕒 Login History"]
+    )
+
+    with players_tab:
+        players = db.get_all_players()
+        st.metric("Total players", len(players))
+        st.dataframe(players, use_container_width=True)
+
+    with history_tab:
+        history = db.get_login_history()
+        st.metric("Total logins", len(history))
+        st.dataframe(history, use_container_width=True)
+
+
+save_current_progress()
+
+
 st.divider()
 
-
 st.caption("🕵️ MysteryBox AI | Every clue brings you closer to the truth.")
-
-
-

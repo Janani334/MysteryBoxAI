@@ -4,16 +4,33 @@ import hashlib
 import hmac
 import os
 import json
+import sqlite3, database
 from datetime import datetime
 
-DB_NAME = "mysterybox.db"
+
+print(database.DB_NAME)
+print([r[1] for r in sqlite3.connect(database.DB_NAME).execute("PRAGMA table_info(players)")])
+
+DB_NAME = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "mysterybox.db"
+)
 
 
 # ---------------- DATABASE CONNECTION ----------------
 
+_schema_ready = False
+
 def get_connection():
-    conn = sqlite3.connect(DB_NAME)
+    global _schema_ready
+    if not _schema_ready:
+        _schema_ready = True      # set first, because create_tables calls get_connection
+        create_tables()
+        create_review_table()
+
+    conn = sqlite3.connect(DB_NAME, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")   # better for many simultaneous users
     return conn
 
 
@@ -76,14 +93,16 @@ def create_tables():
         for row in cursor.execute("PRAGMA table_info(players)").fetchall()
     }
 
+    
     new_columns = {
         "email": "TEXT",
         "profile_pic": "BLOB",
         "last_heart_lost": "TEXT",
-        "completed_levels": "INTEGER DEFAULT 0"
+        "completed_levels": "INTEGER DEFAULT 0",
+        "terms_accepted_at": "TEXT"
     }
 
-    
+
     for column, data_type in new_columns.items():
         if column not in existing_columns:
             cursor.execute(
@@ -138,18 +157,28 @@ def create_tables():
 def register_player(username, email, password):
     conn = get_connection()
 
+    username = username.strip()
+    email = email.strip().lower()
+    now = datetime.now().isoformat()
+
     try:
+        existing = conn.execute("""
+            SELECT username, email FROM players
+            WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)
+        """, (username, email)).fetchone()
+
+        if existing:
+            if existing["username"].lower() == username.lower():
+                return False, "Username already exists."
+            return False, "Email already registered."
+
         conn.execute("""
             INSERT INTO players
             (username, email, password, hearts, xp, coins,
-             level, correct, wrong, hints_used, created_at)
-            VALUES (?, ?, ?, 5, 0, 50, 1, 0, 0, 0, ?)
-        """, (
-            username.strip(),
-            email.strip().lower(),
-            hash_password(password),
-            datetime.now().isoformat()
-        ))
+             level, correct, wrong, hints_used, created_at,
+             terms_accepted_at)
+            VALUES (?, ?, ?, 5, 0, 50, 1, 0, 0, 0, ?, ?)
+        """, (username, email, hash_password(password), now, now))
 
         conn.commit()
         return True, "Registration successful!"
@@ -159,18 +188,19 @@ def register_player(username, email, password):
 
     finally:
         conn.close()
-
+        
 
 # ---------------- EMAIL LOGIN ----------------
 
-def authenticate_player(email, password):
+def authenticate_player(login_id, password):
     conn = get_connection()
 
     player = conn.execute("""
         SELECT username, email, password
         FROM players
-        WHERE email = ?
-    """, (email.strip().lower(),)).fetchone()
+        WHERE LOWER(email) = LOWER(?)
+           OR LOWER(username) = LOWER(?)
+    """, (login_id.strip(), login_id.strip())).fetchone()
 
     conn.close()
 
@@ -396,3 +426,103 @@ def load_game_progress(username):
 
 create_tables()
 
+
+# ---------------- TERMS ACCEPTANCE ----------------
+
+def ensure_terms_column(conn):
+    columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(players)").fetchall()
+    }
+    if "terms_accepted_at" not in columns:
+        conn.execute("ALTER TABLE players ADD COLUMN terms_accepted_at TEXT")
+        conn.commit()
+
+
+def accept_terms(username):
+    conn = get_connection()
+    ensure_terms_column(conn)
+    conn.execute("""
+        UPDATE players
+        SET terms_accepted_at = ?
+        WHERE username = ?
+    """, (datetime.now().isoformat(), username))
+    conn.commit()
+    conn.close()
+
+# ---------------- USER REVIEWS ----------------
+
+def create_review_table():
+    conn = get_connection()
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            rating INTEGER NOT NULL,
+            description TEXT,
+            created_at TEXT
+        )
+    """)
+
+    conn.commit()
+    conn.close()
+
+
+def add_review(username, rating, description):
+    conn = get_connection()
+
+    conn.execute("""
+        INSERT INTO reviews
+        (username, rating, description, created_at)
+        VALUES (?, ?, ?, ?)
+    """, (
+        username,
+        rating,
+        description.strip(),
+        datetime.now().isoformat()
+    ))
+
+    conn.commit()
+    conn.close()
+
+
+def get_reviews():
+    conn = get_connection()
+
+    rows = conn.execute("""
+        SELECT username, rating, description, created_at
+        FROM reviews
+        ORDER BY id DESC
+    """).fetchall()
+
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+create_review_table()
+
+
+create_tables()
+
+
+print("DATABASE PATH:", os.path.abspath(DB_NAME))
+
+def check_players():
+    conn = get_connection()
+
+    print("Database path:", os.path.abspath(DB_NAME))
+
+    players = conn.execute(
+        "SELECT username, email FROM players"
+    ).fetchall()
+
+    for player in players:
+        print(dict(player))
+
+    conn.close()
+
+
+if __name__ == "__main__":
+    create_tables()
+    check_players()
