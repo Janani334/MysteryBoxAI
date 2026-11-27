@@ -8,6 +8,7 @@ import streamlit.components.v1 as components
 
 
 from io import BytesIO
+from pathlib import Path
 from html import unescape, escape
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
@@ -865,6 +866,15 @@ MAGIC_JS = """
   style.id = 'mb-fx-style';
   style.textContent = `
     @media (pointer: fine) { html, body, body * { cursor: none !important; } }
+    html.mb-pointer-off,
+html.mb-pointer-off * {
+    cursor: auto !important;
+}
+
+html.mb-pointer-off .mb-star,
+html.mb-pointer-off .mb-ring {
+    display: none !important;
+}
     .mb-canvas { position: fixed; left: 0; top: 0; pointer-events: none; }
     .mb-star {
       position: fixed; pointer-events: none; z-index: 1000000;
@@ -1051,11 +1061,18 @@ MAGIC_JS = """
 """
 
 
+
+# ---------- APPLY MAGIC POINTER SETTINGS ----------
+
 components.html(
     "<script>"
-    "var code = " + json.dumps(MAGIC_JS) + ";"
     "var d = window.parent.document;"
+    f"d.documentElement.classList.toggle("
+    "'mb-pointer-off', "
+    "{str(not magic_pointer_enabled).lower()}"
+    ");"
     "if (!d.getElementById('mb-fx')) {"
+    "  var code = " + json.dumps(MAGIC_JS) + ";"
     "  var s = d.createElement('script');"
     "  s.id = 'mb-fx';"
     "  s.textContent = code;"
@@ -1064,6 +1081,7 @@ components.html(
     "</script>",
     height=0
 )
+
 
 # ---------------- SIDEBAR ----------------
 
@@ -1074,6 +1092,73 @@ update_hearts()
 with st.sidebar:
     st.markdown("# 🕵️ MysteryBox AI")
     st.caption("THE DIGITAL DETECTIVE AGENCY")
+
+
+    st.divider()
+
+    # ---------- BACKGROUND MUSIC SETTINGS ----------
+
+    st.markdown("### 🎵 Detective Music Studio")
+
+    music_enabled = st.toggle(
+        "🔊 Background Music ON/OFF",
+        value=True,
+        key="music_enabled"
+    )
+
+    music_source = st.radio(
+        "Choose Music Source",
+        ["Default Music", "Online Music URL"],
+        key="music_source"
+    )
+
+    if music_enabled:
+
+        if music_source == "Default Music":
+
+            audio_path = (
+                Path(__file__).resolve().parent
+                / "Audio_file.mp3"
+            )
+
+            if audio_path.is_file():
+                st.audio(
+                    audio_path.read_bytes(),
+                    format="audio/mp3",
+                    loop=True
+                )
+            else:
+                st.warning("Default music file not found.")
+
+        else:
+
+            music_url = st.text_input(
+                "Paste Direct Audio URL",
+                placeholder="https://example.com/music.mp3",
+                key="music_url"
+            )
+
+            if music_url:
+
+                if music_url.startswith(("https://", "http://")):
+                    st.audio(
+                        music_url,
+                        loop=True
+                    )
+                else:
+                    st.warning("Please enter a valid audio URL.")
+
+    else:
+        st.caption("🔇 Background music is OFF")
+
+    st.divider()
+
+    magic_pointer_enabled = st.toggle(
+        "✨ Magic Pointer ON/OFF",
+        value=True,
+        key="magic_pointer_enabled"
+    )
+
 
 
     st.divider()
