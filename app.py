@@ -1,0 +1,1914 @@
+import os
+import random
+import json
+import re
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+
+
+from io import BytesIO
+from html import unescape, escape
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.prompts import ChatPromptTemplate
+
+
+# ---------------- CONFIGURATION ----------------
+
+
+load_dotenv(override=True)
+
+
+st.set_page_config(
+    page_title="MysteryBox AI | Detective Agency",
+    page_icon="🕵️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+
+# ---------------- AI CONNECTION ----------------
+
+
+api_key = os.getenv("GOOGLE_API_KEY")
+
+
+if not api_key:
+    st.error("Gemini API key not found. Please check your .env file.")
+    st.stop()
+
+
+llm = ChatGoogleGenerativeAI(
+    model="gemini-3.5-flash-lite",
+    google_api_key=api_key,
+    temperature=0.8
+)
+
+
+# ---------------- CATEGORY SYSTEM ----------------
+
+
+categories = {
+    "🕵️ Detective & Crime": ["Missing Object", "Secret Identity", "Fictional Crime", "Unsolved Mystery"],
+    "💻 Cyber & Technology": ["Online Scam", "Fake Website", "Cyber Safety", "AI Mystery"],
+    "🎓 Education & Knowledge": ["Science", "Mathematics", "History", "General Knowledge"],
+    "🌍 Social & Society": ["Social Media", "Community Problems", "Environment"],
+    "🎮 Fun & Games": ["Riddles", "Logic Puzzles", "Treasure Hunt", "Escape Room"],
+    "🎬 Entertainment": ["Movie Mystery", "Music Mystery", "Character Quiz"],
+    "🔬 Science & Nature": ["Space", "Animals", "Ocean", "Nature"],
+    "🏛️ History": ["Ancient Civilizations", "Lost Treasures", "Historical Secrets"],
+    "💼 Career & Business": ["Resume Challenge", "Interview Challenge", "Business Mystery"],
+    "💰 Money & Finance": ["Financial Scam", "Budget Challenge", "Shopping Investigation"],
+    "❤️ Relationships": ["Friendship", "Trust", "Communication"],
+    "🍔 Food & Lifestyle": ["Food Mystery", "Restaurant Mystery", "Daily Life"],
+    "✈️ Travel & Adventure": ["Missing Luggage", "Travel Puzzle", "Map Investigation"],
+    "🏥 Health & Safety": ["Safety Awareness", "First Aid Quiz", "Health Myths"],
+    "🧠 Psychology": ["Memory Challenge", "Human Behaviour", "Observation"],
+    "🏡 Everyday Life": ["Household Mystery", "Neighbourhood Puzzle"],
+    "🎨 Art & Creativity": ["Painting Mystery", "Creative Puzzle"],
+    "👻 Fantasy & Supernatural": ["Haunted House", "Ghost Mystery", "Magical World"]
+}
+
+
+ACTIVITY_TO_TYPE = {
+    "MCQ Quiz": "mcq",
+    "Picture Challenge": "image",
+    "Emoji Scene Quiz": "emoji_scene",
+    "Riddle": "riddle",
+    "Brain Puzzle": "puzzle",
+    "Logic Challenge": "puzzle",
+    "Detective Investigation": "detective",
+    "True or False": "true_false",
+    "Word Scramble": "word_scramble",
+    "Find the Difference": "find_difference",
+    "Matching Puzzle": "matching",
+    "Spot the Odd One Out": "spot_odd",
+}
+
+activity_types = list(ACTIVITY_TO_TYPE.keys())
+
+
+# ---------------- SESSION STATE ----------------
+
+
+defaults = {
+    "hearts": 5,
+    "xp": 0,
+    "coins": 50,
+    "level": 1,
+    "correct": 0,
+    "wrong": 0,
+    "hints_used": 0,
+    "last_heart_lost": None,
+    "current_case": "",
+    "chat_history": [],
+    "game_content": "",
+
+
+
+
+     # Interactive Game State
+    "game_questions": [],
+    "game_index": 0,
+    "game_answered": False,
+    "game_feedback": "",
+    "game_hint_visible": False,
+    "game_finished": False,
+    "game_category": "",
+    "game_topic": "",
+    "game_activity": "",
+     "game_round": 0
+}
+
+
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
+# ---------------- HEART REGENERATION ----------------
+
+
+def update_hearts():
+    last_lost = st.session_state.last_heart_lost
+
+
+    if last_lost is None:
+        return
+
+
+    now = datetime.now()
+    elapsed = now - last_lost
+    recovered = int(elapsed.total_seconds() // 1800)
+
+
+    if recovered > 0:
+        old_hearts = st.session_state.hearts
+        st.session_state.hearts = min(5, old_hearts + recovered)
+
+
+        if st.session_state.hearts >= 5:
+            st.session_state.last_heart_lost = None
+        else:
+            st.session_state.last_heart_lost += timedelta(
+                minutes=30 * recovered
+            )
+
+
+def lose_heart():
+    update_hearts()
+
+
+    if st.session_state.hearts > 0:
+        st.session_state.hearts -= 1
+
+
+        if st.session_state.last_heart_lost is None:
+            st.session_state.last_heart_lost = datetime.now()
+
+
+def reward_player(correct):
+    if st.session_state.hearts <= 0:
+        st.warning("No hearts remaining. Wait for regeneration.")
+        return
+
+
+    if correct:
+        st.session_state.correct += 1
+        st.session_state.xp += 20
+        st.session_state.coins += 10
+        st.session_state.level = st.session_state.xp // 100 + 1
+        st.success("Correct! +20 XP and +10 coins.")
+    else:
+        st.session_state.wrong += 1
+        lose_heart()
+        st.error("Incorrect! One heart lost.")
+
+
+# ---------------- AI GENERATION ----------------
+
+
+def generate_content(instructions):
+    response = llm.invoke(instructions)
+
+
+    if isinstance(response.content, str):
+        return response.content
+
+
+    if isinstance(response.content, list):
+        return "\n".join(
+            item.get("text", str(item))
+            if isinstance(item, dict) else str(item)
+            for item in response.content
+        )
+
+
+    return str(response.content)
+
+
+def parse_game_questions(content):
+    """Convert Gemini JSON response into validated questions."""
+
+    content = content.strip()
+
+    # Remove Markdown code fences
+    content = re.sub(r"^```(?:json)?\s*", "", content)
+    content = re.sub(r"\s*```$", "", content)
+
+    # Extract JSON
+    start = content.find("{")
+    end = content.rfind("}")
+
+    if start == -1 or end == -1:
+        raise ValueError("AI did not return valid JSON.")
+
+    data = json.loads(content[start:end + 1])
+    questions = data.get("questions", [])
+
+    if len(questions) != 5:
+        raise ValueError("AI must generate exactly five questions.")
+
+    allowed_types = [
+        "mcq",
+        "image",
+        "riddle",
+        "puzzle",
+        "text",
+        "true_false",
+        "word_scramble",
+        "find_difference",
+        "matching",
+        "spot_odd",
+        "detective",
+        "emoji_scene"
+    ]
+
+    for q in questions:
+
+        q.setdefault("title", "Detective Challenge")
+        q.setdefault("options", [])
+        q.setdefault("image_search", "")
+        q.setdefault("accepted_answers", [])
+
+        required = [
+            "title",
+            "question_type",
+            "question",
+            "correct_answer",
+            "hint",
+            "explanation"
+        ]
+
+        for field in required:
+            if not q.get(field):
+                raise ValueError(
+                    f"Question is missing: {field}"
+                )
+
+        if q["question_type"] not in allowed_types:
+            raise ValueError(
+                f"Unsupported question type: {q['question_type']}"
+            )
+
+        if q["question_type"] in [
+            "mcq", "spot_odd", "true_false",
+            "image", "emoji_scene", "find_difference"
+        ]:
+
+        
+            if len(q["options"]) < 2:
+                raise ValueError(
+                    f"{q['question_type']} must have answer options."
+                )
+
+            if q["correct_answer"] not in q["options"]:
+                raise ValueError(
+                    "Correct answer must match one of the options."
+                )
+
+    return questions
+
+
+
+# @st.cache_data(ttl=3600, show_spinner=False)
+# def get_online_image(search_query):
+def get_online_image(search_query):
+
+    if not search_query or not search_query.strip():
+        return None
+
+    headers = {
+        "User-Agent": "MysteryBoxAI/1.0 (Educational application)"
+    }
+
+    try:
+        # STEP 1: Search Wikimedia Commons
+        search_response = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": f"filetype:bitmap {search_query}",
+                "srnamespace": 6,
+                "srlimit": 15,
+                "format": "json"
+            },
+            headers=headers,
+            timeout=20
+        )
+
+        search_response.raise_for_status()
+
+        search_results = search_response.json().get(
+            "query", {}
+        ).get("search", [])
+
+        if not search_results:
+            return None
+
+        # STEP 2: Get image information
+        page_ids = [
+            str(item["pageid"])
+            for item in search_results
+        ]
+
+        image_response = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "pageids": "|".join(page_ids),
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "iiurlwidth": 1000,
+                "format": "json"
+            },
+            headers=headers,
+            timeout=20
+        )
+
+        image_response.raise_for_status()
+
+        pages = image_response.json().get(
+            "query", {}
+        ).get("pages", {})
+
+        # STEP 3: Try available images
+        for page in pages.values():
+
+            image_info = page.get("imageinfo", [])
+
+            if not image_info:
+                continue
+
+            info = image_info[0]
+
+            image_url = (
+                info.get("thumburl")
+                or info.get("url")
+            )
+
+            if not image_url:
+                continue
+
+            # Skip unsupported image formats
+            if image_url.lower().endswith(
+                (".svg", ".svg.png")
+            ):
+                continue
+
+            try:
+                download_response = requests.get(
+                    image_url,
+                    headers=headers,
+                    timeout=20
+                )
+
+                download_response.raise_for_status()
+
+                content_type = download_response.headers.get(
+                    "Content-Type", ""
+                ).lower()
+
+                if not content_type.startswith("image/"):
+                    continue
+
+                if not download_response.content:
+                    continue
+
+                metadata = info.get(
+                    "extmetadata", {}
+                )
+
+                artist = metadata.get(
+                    "Artist", {}
+                ).get("value", "Unknown")
+
+                license_name = metadata.get(
+                    "LicenseShortName", {}
+                ).get("value", "Check original source")
+
+                return {
+                    "bytes": download_response.content,
+                    "title": page.get(
+                        "title", "Mystery Image"
+                    ),
+                    "artist": unescape(
+                        re.sub("<[^>]+>", "", artist)
+                    ),
+                    "license": license_name,
+                    "source": image_url
+                }
+
+            except requests.RequestException:
+                continue
+
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError
+    ):
+        return None
+
+    return None
+
+def fetch_openverse_image(search_query):
+    """Second photo source (free, no key needed)."""
+    headers = {
+        "User-Agent": "MysteryBoxAI/1.0 (Educational application)"
+    }
+
+    try:
+        response = requests.get(
+            "https://api.openverse.org/v1/images/",
+            params={"q": search_query, "page_size": 10},
+            headers=headers,
+            timeout=10
+        )
+        response.raise_for_status()
+
+        for item in response.json().get("results", []):
+
+            image_url = item.get("thumbnail") or item.get("url")
+
+            if not image_url:
+                continue
+
+            try:
+                download = requests.get(
+                    image_url, headers=headers, timeout=10
+                )
+                download.raise_for_status()
+
+                content_type = download.headers.get(
+                    "Content-Type", ""
+                ).lower()
+
+                if not content_type.startswith("image/"):
+                    continue
+
+                if not download.content:
+                    continue
+
+                return {
+                    "bytes": download.content,
+                    "title": item.get("title") or "Mystery Image",
+                    "artist": item.get("creator") or "Unknown",
+                    "license": str(item.get("license", "Unknown")).upper(),
+                    "source": item.get("foreign_landing_url") or image_url
+                }
+
+            except requests.RequestException:
+                continue
+
+    except (requests.RequestException, ValueError, KeyError):
+        return None
+
+    return None
+
+
+def find_image(search_query):
+    """Try Wikimedia, then Openverse, with shorter searches."""
+    words = search_query.split()
+
+    attempts = [search_query]
+
+    if len(words) > 2:
+        attempts.append(" ".join(words[:2]))
+
+    if len(words) > 1:
+        attempts.append(words[0])
+
+    for attempt in attempts:
+        result = get_online_image(attempt) or fetch_openverse_image(attempt)
+
+        if result:
+            return result
+
+    return None
+
+def show_emoji_card(text, label=""):
+    """Show an emoji picture in a big styled card."""
+    if not text or not str(text).strip():
+        return
+    if label:
+        st.markdown(f"<div class='emoji-label'>{label}</div>",
+                    unsafe_allow_html=True)
+    safe = escape(str(text)).replace("\n", "<br>")
+    st.markdown(f"<div class='emoji-card'>{safe}</div>",
+                unsafe_allow_html=True)
+
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&display=swap');
+
+/* ---------- BACKGROUND ---------- */
+.stApp {
+    font-family: 'Poppins', sans-serif;
+    background: linear-gradient(-45deg, #1a0b3b, #3b1466, #0f3a5f, #2a0f4a, #12304f);
+    background-size: 400% 400%;
+    animation: bgFlow 18s ease infinite;
+    color: #ffffff;
+}
+@keyframes bgFlow {
+    0%   { background-position: 0% 50%; }
+    50%  { background-position: 100% 50%; }
+    100% { background-position: 0% 50%; }
+}
+
+/* twinkling stars */
+.stApp::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    background-image:
+        radial-gradient(2px 2px at 20% 30%, #fff, transparent),
+        radial-gradient(2px 2px at 70% 20%, #ffd9fb, transparent),
+        radial-gradient(1.5px 1.5px at 40% 70%, #bff3ff, transparent),
+        radial-gradient(2px 2px at 85% 65%, #fff, transparent),
+        radial-gradient(1.5px 1.5px at 10% 85%, #ffe9a8, transparent),
+        radial-gradient(1.5px 1.5px at 60% 90%, #fff, transparent);
+    background-size: 600px 600px;
+    animation: twinkle 4s ease-in-out infinite alternate;
+}
+@keyframes twinkle { from { opacity: .35; } to { opacity: 1; } }
+
+/* moving glitter dust */
+.stApp::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    opacity: .55;
+    background-image:
+        radial-gradient(1.5px 1.5px at 12% 22%, #fff, transparent),
+        radial-gradient(1px 1px at 33% 64%, #ffe9a8, transparent),
+        radial-gradient(1.5px 1.5px at 55% 12%, #ffd9fb, transparent),
+        radial-gradient(1px 1px at 78% 48%, #bff3ff, transparent),
+        radial-gradient(1.5px 1.5px at 90% 82%, #fff, transparent),
+        radial-gradient(1px 1px at 22% 90%, #c4b5fd, transparent),
+        radial-gradient(1px 1px at 66% 78%, #fff, transparent);
+    background-size: 420px 420px;
+    animation: glitterShift 10s linear infinite, twinkle 2.5s ease-in-out infinite alternate;
+}
+@keyframes glitterShift {
+    from { background-position: 0 0; }
+    to   { background-position: 420px 420px; }
+}
+
+header[data-testid="stHeader"] { background: transparent; }
+
+/* ---------- CLEAR WHITE TEXT EVERYWHERE ---------- */
+.stApp, .stApp p, .stApp li, .stApp label, .stApp span,
+div[data-testid="stMarkdownContainer"],
+div[data-testid="stMarkdownContainer"] * {
+    color: #ffffff;
+}
+h1, h2, h3, h4, h5 {
+    font-family: 'Poppins', sans-serif;
+    color: #ffffff !important;
+    text-shadow: 0 0 12px rgba(255, 150, 240, .8), 0 0 26px rgba(168, 85, 247, .6);
+    animation: glowPulse 3s ease-in-out infinite alternate;
+}
+@keyframes glowPulse {
+    from { text-shadow: 0 0 10px rgba(255, 150, 240, .6), 0 0 20px rgba(168, 85, 247, .4); }
+    to   { text-shadow: 0 0 18px rgba(255, 190, 250, 1), 0 0 36px rgba(34, 211, 238, .7); }
+}
+a { color: #8ae6ff !important; }
+hr { border-color: rgba(255, 255, 255, .25); }
+div[data-testid="stCaptionContainer"],
+div[data-testid="stCaptionContainer"] * { color: #e6dbff !important; }
+div[data-testid="stSpinner"] * { color: #ffffff !important; }
+div[data-testid="stProgress"] * { color: #ffffff !important; }
+
+/* ---------- GLASS SIDEBAR ---------- */
+section[data-testid="stSidebar"] {
+    background: transparent;
+    border-right: 1px solid rgba(255, 255, 255, .22);
+}
+section[data-testid="stSidebar"] > div:first-child {
+    background: rgba(20, 10, 55, .55);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+}
+section[data-testid="stSidebar"] * { color: #ffffff; }
+
+/* ---------- MAGIC NAVIGATION ---------- */
+section[data-testid="stSidebar"] div[role="radiogroup"] > label {
+    position: relative;
+    overflow: hidden;
+    background: rgba(255, 255, 255, .07);
+    border: 1px solid rgba(255, 255, 255, .18);
+    border-radius: 14px;
+    padding: 10px 14px;
+    margin-bottom: 8px;
+    transition: all .3s ease;
+}
+section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+    transform: translateX(8px);
+    background: linear-gradient(90deg, rgba(236, 72, 153, .5), rgba(34, 211, 238, .4));
+    box-shadow: 0 0 22px rgba(236, 72, 153, .7);
+}
+section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover::after {
+    content: "✨";
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    animation: pop .6s ease-in-out infinite alternate;
+}
+section[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
+    background: linear-gradient(90deg, rgba(168, 85, 247, .65), rgba(236, 72, 153, .55));
+    border-color: #ff9de6;
+    box-shadow: 0 0 24px rgba(168, 85, 247, .8);
+}
+@keyframes pop {
+    from { transform: translateY(-50%) scale(.7); opacity: .5; }
+    to   { transform: translateY(-50%) scale(1.3); opacity: 1; }
+}
+
+/* ---------- GLITTER BUTTONS ---------- */
+div.stButton > button,
+div.stDownloadButton > button {
+    position: relative;
+    overflow: hidden;
+    background:
+        radial-gradient(circle at 20% 30%, rgba(255,255,255,.9) 0 1px, transparent 2px),
+        radial-gradient(circle at 70% 65%, rgba(255,255,255,.8) 0 1px, transparent 2px),
+        radial-gradient(circle at 45% 80%, rgba(255,233,168,.9) 0 1px, transparent 2px),
+        linear-gradient(90deg, #8e2de2, #ec4899, #22d3ee);
+    background-size: 38px 38px, 52px 52px, 44px 44px, 200% 100%;
+    background-position: 0 0, 0 0, 0 0, 0% 0;
+    color: #ffffff;
+    font-weight: 600;
+    letter-spacing: .5px;
+    border: 1px solid rgba(255, 255, 255, .5);
+    border-radius: 14px;
+    box-shadow: 0 4px 20px rgba(168, 85, 247, .5);
+    transition: all .35s ease;
+}
+div.stButton > button p,
+div.stDownloadButton > button p { color: #ffffff !important; }
+div.stButton > button:hover,
+div.stDownloadButton > button:hover {
+    background-position: 19px 19px, -26px 14px, 22px -22px, 100% 0;
+    transform: translateY(-3px) scale(1.02);
+    box-shadow: 0 0 28px rgba(236, 72, 153, .9), 0 0 54px rgba(34, 211, 238, .5);
+    border-color: #ffffff;
+}
+div.stButton > button:active,
+div.stDownloadButton > button:active { transform: scale(.95); }
+div.stButton > button::after,
+div.stDownloadButton > button::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: -120%;
+    width: 60%;
+    height: 100%;
+    background: linear-gradient(120deg, transparent, rgba(255, 255, 255, .6), transparent);
+    transform: skewX(-20deg);
+}
+div.stButton > button:hover::after,
+div.stDownloadButton > button:hover::after {
+    left: 140%;
+    transition: left .8s ease;
+}
+
+/* ---------- INPUTS (dark glass, white text) ---------- */
+div[data-baseweb="select"] > div,
+div[data-baseweb="input"] > div,
+div[data-baseweb="textarea"] > div {
+    background: rgba(20, 10, 55, .7) !important;
+    border: 1px solid rgba(255, 255, 255, .3) !important;
+    border-radius: 12px !important;
+    transition: all .3s ease;
+}
+div[data-baseweb="select"] > div:hover,
+div[data-baseweb="input"] > div:hover,
+div[data-baseweb="textarea"] > div:hover {
+    border-color: #ff9de6 !important;
+    box-shadow: 0 0 16px rgba(255, 157, 230, .55);
+}
+div[data-baseweb="select"] *,
+div[data-baseweb="input"] input,
+div[data-baseweb="textarea"] textarea,
+input, textarea {
+    color: #ffffff !important;
+    -webkit-text-fill-color: #ffffff !important;
+}
+input::placeholder, textarea::placeholder {
+    color: #d3c4fa !important;
+    -webkit-text-fill-color: #d3c4fa !important;
+    opacity: 1;
+}
+div[data-baseweb="select"] svg { fill: #ffffff !important; }
+
+/* dropdown menu list */
+div[data-baseweb="popover"],
+div[data-baseweb="popover"] > div,
+div[data-baseweb="menu"],
+ul[role="listbox"] {
+    background: #2a1259 !important;
+    border: 1px solid rgba(255, 157, 230, .45);
+    border-radius: 12px;
+}
+li[role="option"],
+li[role="option"] * { color: #ffffff !important; }
+li[role="option"]:hover,
+li[role="option"][aria-selected="true"] {
+    background: rgba(236, 72, 153, .4) !important;
+}
+
+/* ---------- ALERTS, METRICS, EXPANDERS ---------- */
+div[data-testid="stAlert"] {
+    background: rgba(25, 12, 60, .8) !important;
+    border: 1px solid rgba(255, 157, 230, .5) !important;
+    border-radius: 16px;
+    backdrop-filter: blur(12px);
+}
+div[data-testid="stAlert"] * { color: #ffffff !important; }
+
+div[data-testid="stMetric"],
+div[data-testid="stExpander"] {
+    background: rgba(25, 12, 60, .6);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, .25);
+    border-radius: 16px;
+    padding: 15px;
+    transition: all .3s ease;
+}
+div[data-testid="stMetric"] *,
+div[data-testid="stExpander"] * { color: #ffffff !important; }
+div[data-testid="stMetric"]:hover {
+    transform: translateY(-5px);
+    box-shadow: 0 0 28px rgba(168, 85, 247, .7);
+}
+
+/* ---------- CHAT ---------- */
+div[data-testid="stChatMessage"] {
+    background: rgba(25, 12, 60, .6);
+    border: 1px solid rgba(255, 255, 255, .22);
+    border-radius: 16px;
+}
+div[data-testid="stChatInput"] > div {
+    background: rgba(25, 12, 60, .85) !important;
+    border-radius: 14px;
+}
+div[data-testid="stBottom"] > div,
+div[data-testid="stBottomBlockContainer"] { background: transparent !important; }
+
+/* ---------- HOME HERO ---------- */
+.hero-glass {
+    position: relative;
+    overflow: hidden;
+    background: rgba(25, 12, 60, .5);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, .3);
+    border-radius: 24px;
+    padding: 35px;
+    text-align: center;
+    box-shadow: 0 8px 40px rgba(168, 85, 247, .5), inset 0 0 30px rgba(255, 255, 255, .06);
+    animation: floaty 5s ease-in-out infinite;
+}
+.hero-glass::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: -150%;
+    width: 60%;
+    height: 100%;
+    background: linear-gradient(120deg, transparent, rgba(255, 255, 255, .35), transparent);
+    transform: skewX(-20deg);
+    animation: sweep 5s ease-in-out infinite;
+}
+@keyframes sweep {
+    0%   { left: -150%; }
+    60%, 100% { left: 180%; }
+}
+@keyframes floaty {
+    0%, 100% { transform: translateY(0); }
+    50%      { transform: translateY(-8px); }
+}
+
+/* ---------- GAME VISUALS ---------- */
+.emoji-card {
+    background: rgba(25, 12, 60, .6);
+    backdrop-filter: blur(14px);
+    border: 2px solid rgba(255, 157, 230, .6);
+    border-radius: 20px;
+    padding: 24px;
+    text-align: center;
+    font-size: 46px;
+    line-height: 1.5;
+    letter-spacing: 8px;
+    box-shadow: 0 0 30px rgba(168, 85, 247, .6);
+    margin: 10px 0 18px 0;
+}
+.emoji-label {
+    color: #ffd1f7;
+    font-weight: bold;
+    text-align: center;
+}
+div[role="radiogroup"] > label {
+    background: rgba(25, 12, 60, .55);
+    border: 1px solid rgba(255, 255, 255, .28);
+    border-radius: 12px;
+    padding: 10px 14px;
+    margin-bottom: 8px;
+    transition: all .25s ease;
+}
+div[role="radiogroup"] > label * { color: #ffffff !important; }
+div[role="radiogroup"] > label:hover {
+    background: rgba(236, 72, 153, .35);
+    box-shadow: 0 0 16px rgba(236, 72, 153, .6);
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ---------------- MAGIC POINTER EFFECTS ----------------
+
+MAGIC_JS = """
+(function () {
+  if (document.getElementById('mb-fx-style')) return;
+
+  var style = document.createElement('style');
+  style.id = 'mb-fx-style';
+  style.textContent = `
+    @media (pointer: fine) { html, body, body * { cursor: none !important; } }
+    .mb-canvas { position: fixed; left: 0; top: 0; pointer-events: none; }
+    .mb-star {
+      position: fixed; pointer-events: none; z-index: 1000000;
+      font-size: 22px; line-height: 1; color: #fff;
+      text-shadow: 0 0 8px #ff9de6, 0 0 16px #8ae6ff, 0 0 26px #c4b5fd;
+      animation: mbspin 3s linear infinite;
+    }
+    @keyframes mbspin {
+      0%   { transform: translate(-50%, -50%) rotate(0deg) scale(1); }
+      50%  { transform: translate(-50%, -50%) rotate(180deg) scale(1.3); }
+      100% { transform: translate(-50%, -50%) rotate(360deg) scale(1); }
+    }
+    .mb-ring {
+      position: fixed; width: 38px; height: 38px; border-radius: 50%;
+      border: 2px solid rgba(255, 157, 230, .85); pointer-events: none;
+      z-index: 999999; transform: translate(-50%, -50%);
+      transition: width .2s, height .2s, background .2s, left .09s ease-out, top .09s ease-out;
+    }
+    .mb-ring.mb-hot { width: 60px; height: 60px; background: rgba(255, 157, 230, .2); border-color: #8ae6ff; }
+    .mb-ring.mb-click { width: 24px; height: 24px; }
+    .mb-ripple {
+      position: fixed; width: 20px; height: 20px; border-radius: 50%;
+      border: 2px solid #ff9de6; pointer-events: none; z-index: 999997;
+      box-shadow: 0 0 14px #8ae6ff;
+      transform: translate(-50%, -50%) scale(1);
+      animation: mbripple .8s ease-out forwards;
+    }
+    @keyframes mbripple {
+      to { transform: translate(-50%, -50%) scale(9); opacity: 0; }
+    }
+    .mb-spark {
+      position: fixed; pointer-events: none; z-index: 999998;
+      transform: translate(-50%, -50%);
+      animation: mbfade .9s ease-out forwards;
+    }
+    @keyframes mbfade {
+      0%   { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+      100% { opacity: 0; transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy))) scale(.2) rotate(200deg); }
+    }
+  `;
+  document.head.appendChild(style);
+
+  var colors = ['#ff9de6', '#8ae6ff', '#ffe9a8', '#c4b5fd', '#ffffff'];
+  var symbols = ['✦', '✧', '✨', '★', '·'];
+
+  /* ---- canvases: falling glitter + rainbow comet trail ---- */
+  var gc = document.createElement('canvas');
+  gc.className = 'mb-canvas';
+  gc.style.zIndex = '1';
+  var tc = document.createElement('canvas');
+  tc.className = 'mb-canvas';
+  tc.style.zIndex = '999996';
+  document.body.appendChild(gc);
+  document.body.appendChild(tc);
+  var gx = gc.getContext('2d');
+  var tx = tc.getContext('2d');
+  var W = 0, H = 0;
+
+  function resize() {
+    W = gc.width = tc.width = window.innerWidth;
+    H = gc.height = tc.height = window.innerHeight;
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  function sparkle(ctx, x, y, R, r) {
+    ctx.beginPath();
+    for (var i = 0; i < 8; i++) {
+      var ang = i * Math.PI / 4;
+      var rad = (i % 2 === 0) ? R : r;
+      ctx.lineTo(x + Math.cos(ang) * rad, y + Math.sin(ang) * rad);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  var flakes = [];
+  for (var i = 0; i < 70; i++) {
+    flakes.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      r: 1 + Math.random() * 2.2,
+      vy: 0.15 + Math.random() * 0.5,
+      vx: (Math.random() - 0.5) * 0.3,
+      t: Math.random() * 6.28,
+      s: 0.02 + Math.random() * 0.05,
+      c: colors[Math.floor(Math.random() * colors.length)]
+    });
+  }
+
+  var pts = [];
+
+  function loop() {
+    gx.clearRect(0, 0, W, H);
+    for (var k = 0; k < flakes.length; k++) {
+      var p = flakes[k];
+      p.y += p.vy;
+      p.x += p.vx + Math.sin(p.t) * 0.2;
+      p.t += p.s;
+      if (p.y > H + 6) { p.y = -6; p.x = Math.random() * W; }
+      gx.globalAlpha = 0.3 + 0.7 * Math.abs(Math.sin(p.t * 3));
+      gx.fillStyle = p.c;
+      gx.shadowColor = p.c;
+      gx.shadowBlur = 8;
+      sparkle(gx, p.x, p.y, p.r * 2.4, p.r * 0.6);
+    }
+    gx.globalAlpha = 1;
+
+    tx.clearRect(0, 0, W, H);
+    for (var j = pts.length - 1; j >= 0; j--) {
+      var q = pts[j];
+      q.life -= 0.035;
+      if (q.life <= 0) { pts.splice(j, 1); continue; }
+      var hue = (Date.now() / 5 + j * 8) % 360;
+      tx.beginPath();
+      tx.fillStyle = 'hsla(' + hue + ',100%,70%,' + (q.life * 0.7) + ')';
+      tx.shadowColor = 'hsl(' + hue + ',100%,70%)';
+      tx.shadowBlur = 12;
+      tx.arc(q.x, q.y, q.life * 9, 0, 6.2832);
+      tx.fill();
+    }
+    requestAnimationFrame(loop);
+  }
+  loop();
+
+  /* ---- cursor: spinning star + ring ---- */
+  var star = document.createElement('div');
+  star.className = 'mb-star';
+  star.textContent = '✦';
+  var ring = document.createElement('div');
+  ring.className = 'mb-ring';
+  document.body.appendChild(star);
+  document.body.appendChild(ring);
+
+  var last = 0;
+
+  function spark(x, y, burst) {
+    var s = document.createElement('span');
+    s.className = 'mb-spark';
+    s.textContent = symbols[Math.floor(Math.random() * symbols.length)];
+    var c = colors[Math.floor(Math.random() * colors.length)];
+    s.style.color = c;
+    s.style.textShadow = '0 0 8px ' + c;
+    s.style.left = x + 'px';
+    s.style.top = y + 'px';
+    s.style.fontSize = (10 + Math.random() * 14) + 'px';
+    var spread = burst ? 100 : 30;
+    s.style.setProperty('--dx', ((Math.random() - 0.5) * spread * 2) + 'px');
+    s.style.setProperty('--dy', ((Math.random() * spread) + (burst ? -spread / 2 : 10)) + 'px');
+    document.body.appendChild(s);
+    setTimeout(function () { s.remove(); }, 900);
+  }
+
+  document.addEventListener('mousemove', function (e) {
+    star.style.left = e.clientX + 'px';
+    star.style.top = e.clientY + 'px';
+    ring.style.left = e.clientX + 'px';
+    ring.style.top = e.clientY + 'px';
+    pts.push({ x: e.clientX, y: e.clientY, life: 1 });
+    if (pts.length > 40) pts.shift();
+    var now = Date.now();
+    if (now - last > 45) { last = now; spark(e.clientX, e.clientY, false); }
+  });
+
+  document.addEventListener('mouseover', function (e) {
+    var hot = e.target.closest && e.target.closest(
+      'button, a, label, [role="button"], [data-baseweb="select"], input'
+    );
+    ring.classList.toggle('mb-hot', !!hot);
+  });
+
+  document.addEventListener('mousedown', function (e) {
+    for (var n = 0; n < 22; n++) spark(e.clientX, e.clientY, true);
+    var rp = document.createElement('div');
+    rp.className = 'mb-ripple';
+    rp.style.left = e.clientX + 'px';
+    rp.style.top = e.clientY + 'px';
+    document.body.appendChild(rp);
+    setTimeout(function () { rp.remove(); }, 800);
+    ring.classList.add('mb-click');
+    setTimeout(function () { ring.classList.remove('mb-click'); }, 200);
+  });
+})();
+"""
+
+
+components.html(
+    "<script>"
+    "var code = " + json.dumps(MAGIC_JS) + ";"
+    "var d = window.parent.document;"
+    "if (!d.getElementById('mb-fx')) {"
+    "  var s = d.createElement('script');"
+    "  s.id = 'mb-fx';"
+    "  s.textContent = code;"
+    "  d.body.appendChild(s);"
+    "}"
+    "</script>",
+    height=0
+)
+
+# ---------------- SIDEBAR ----------------
+
+
+update_hearts()
+
+
+with st.sidebar:
+    st.markdown("# 🕵️ MysteryBox AI")
+    st.caption("THE DIGITAL DETECTIVE AGENCY")
+
+
+    st.divider()
+
+
+    page = st.radio(
+        "INVESTIGATION MENU",
+        [
+            "🏠 Home",
+            "📁 Mystery Cases",
+            "🎮 Game Zone",
+            "💬 Detective Chat",
+            "🏆 My Dashboard"
+        ]
+    )
+
+
+    st.divider()
+
+
+    st.markdown("### ❤️ Detective Energy")
+    st.write("❤️ " * st.session_state.hearts +
+             "🖤 " * (5 - st.session_state.hearts))
+
+
+    st.caption("One heart regenerates every 30 minutes.")
+
+
+    st.write(f"⭐ XP: {st.session_state.xp}")
+    st.write(f"🪙 Coins: {st.session_state.coins}")
+    st.write(f"🏅 Level: {st.session_state.level}")
+
+
+# ---------------- HOME PAGE ----------------
+
+
+if page == "🏠 Home":
+
+
+    st.title("🔍 Welcome to MysteryBox AI")
+    st.subheader("Every mystery hides a secret. Every clue tells a story.")
+
+
+    st.markdown("""
+    <div class="hero-glass">
+        <h1>🗝️ THE MYSTERY AWAITS YOU</h1>
+        <p>Investigate real-world inspired problems, solve fictional
+        mysteries, challenge your brain and uncover hidden secrets.</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+
+    st.write("")
+
+
+    col1, col2, col3 = st.columns(3)
+
+
+    with col1:
+        st.metric("Mystery Categories", len(categories))
+
+
+    with col2:
+        st.metric("Game Types", len(activity_types))
+
+
+    with col3:
+        st.metric("Available Hearts", st.session_state.hearts)
+
+
+    st.markdown("### 🔎 Choose Your Adventure")
+
+
+    col1, col2 = st.columns(2)
+
+
+    with col1:
+        st.info("🕵️ **Investigate Mysteries**\n\nExplore cases, suspects and hidden clues.")
+
+
+    with col2:
+        st.info("🧩 **Play Brain Games**\n\nSolve quizzes, riddles and puzzles.")
+
+
+# ---------------- MYSTERY CASES ----------------
+
+
+elif page == "📁 Mystery Cases":
+
+
+    st.title("📁 Mystery Investigation Room")
+    st.write("Choose your investigation preferences.")
+
+
+    selected_category = st.selectbox(
+        "Select Category",
+        list(categories.keys())
+    )
+
+
+    selected_topic = st.selectbox(
+        "Select Mystery Topic",
+        categories[selected_category]
+    )
+
+
+    age_group = st.selectbox(
+        "Select Age Group",
+        ["Children (6-12)", "Teenagers (13-17)", "Adults (18+)", "All Ages"]
+    )
+
+
+    difficulty = st.select_slider(
+        "Select Difficulty",
+        options=["Easy", "Medium", "Hard"]
+    )
+
+
+    generation_mode = st.radio(
+        "Generation Mode",
+        ["Category Based", "Random Mystery"],
+        horizontal=True
+    )
+
+
+    if st.button("🗝️ OPEN MYSTERY BOX", use_container_width=True):
+
+
+        if generation_mode == "Random Mystery":
+            selected_category = random.choice(list(categories.keys()))
+            selected_topic = random.choice(categories[selected_category])
+
+
+        with st.spinner("🔍 Detective is preparing your case..."):
+
+
+            prompt = f"""
+            You are the MysteryBox AI chief detective.
+
+
+            Create an engaging interactive mystery.
+
+
+            Category: {selected_category}
+            Topic: {selected_topic}
+            Age group: {age_group}
+            Difficulty: {difficulty}
+
+
+            Include:
+            - A captivating title and introduction
+            - A detailed mystery scenario
+            - Three suspects
+            - Five numbered clues
+            - Three investigation questions
+            - Three progressive hints
+            - A separate final solution for the game master
+
+
+            Do not reveal the final solution in the player-facing case.
+            Keep the content age-appropriate.
+
+
+            For real-world inspired cases, use fictional names and
+            scenarios. Do not present invented events as real facts.
+            """
+
+
+            st.session_state.current_case = generate_content(prompt)
+            st.session_state.chat_history = []
+
+
+    if st.session_state.current_case:
+        st.divider()
+        st.markdown("## 🕵️ YOUR CASE FILE")
+        st.markdown(st.session_state.current_case)
+
+
+        st.download_button(
+            "📥 Download Case File",
+            st.session_state.current_case,
+            file_name="MysteryBox_Case.txt"
+        )
+
+
+
+# ---------------- GAME ZONE ----------------
+
+elif page == "🎮 Game Zone":
+
+    st.title("🎮 MysteryBox Game Zone")
+    st.write("Choose your category and solve five interactive questions!")
+
+    
+    # ---------------- GAME SETTINGS ----------------
+
+
+    selected_category = st.selectbox(
+        "Choose Category",
+        list(categories.keys()),
+        key="game_category_choice"
+    )
+
+
+    selected_topic = st.selectbox(
+        "Choose Topic",
+        categories[selected_category],
+        key="game_topic_choice"
+    )
+
+
+    selected_activity = st.selectbox(
+        "Choose Activity",
+        ["Mixed Challenge"] + activity_types,
+        key="game_activity_choice"
+    )
+
+
+    selected_age = st.selectbox(
+        "Player Age Group",
+        ["Children (6-12)", "Teenagers (13-17)",
+         "Adults (18+)", "All Ages"],
+        key="game_age_choice"
+    )
+
+
+    game_difficulty = st.selectbox(
+        "Difficulty Level",
+        ["Easy", "Medium", "Hard"],
+        key="game_difficulty_choice"
+    )
+
+
+    # ---------------- GENERATE CHALLENGE ----------------
+
+
+    if st.button("🎲 GENERATE CHALLENGE", use_container_width=True):
+
+        if selected_activity == "Mixed Challenge":
+            type_rule = (
+                "Create these five question types in this order: "
+                "image, emoji_scene, find_difference, mcq, riddle."
+            )
+        else:
+            forced = ACTIVITY_TO_TYPE[selected_activity]
+            type_rule = (
+                f'ALL five questions must use question_type = "{forced}". '
+                "Do not use any other type."
+            )
+
+        prompt = f"""
+You are the MysteryBox AI Game Master.
+
+
+Generate EXACTLY FIVE interactive questions.
+
+
+Category: {selected_category}
+Topic: {selected_topic}
+Activity: {selected_activity}
+Age group: {selected_age}
+Difficulty: {game_difficulty}
+
+
+# For Mixed Challenge, create these five question types in this order:
+# 1. mcq
+# 2. image
+# 3. find_difference
+# 4. riddle
+# 5. detective
+
+
+# # For other activities, create five questions of the selected activity.
+
+
+{type_rule}
+
+Use ONLY these question_type values:
+mcq, image, emoji_scene, riddle, puzzle, text, true_false,
+word_scramble, find_difference, matching, spot_odd, detective
+
+
+Every question must contain these fields:
+- title
+- question_type
+- question
+- options
+- correct_answer
+- accepted_answers
+- hint
+- explanation
+- image_search
+- visual_a
+- visual_b
+
+
+IMPORTANT RULES:
+
+
+1. MCQ:
+   - Provide exactly four options.
+   - correct_answer must exactly match one option.
+   - The player must select an option.
+
+   
+2. IMAGE (photo question):
+   - image_search: 1-3 simple English words naming ONE concrete,
+     photographable object, animal, place or person type
+     (e.g. "sunglasses", "magnifying glass", "Bengal tiger",
+     "Taj Mahal"). Never abstract ideas like "secret identity".
+     Never empty. Never a sentence.
+   - Ask ONE question answerable by LOOKING at the photo
+     (e.g. "Which animal is shown?").
+   - Provide exactly four options; correct_answer must match one exactly.
+   - ALSO fill visual_a with a 3-4 line emoji illustration of the same
+     subject (used if the photo cannot load).
+
+2b. EMOJI_SCENE:
+   - visual_a: an emoji scene of 2-4 lines (max 8 emojis per line),
+     no words inside it.
+   - Ask a question that needs studying the scene (count, position,
+     missing item, pattern).
+   - Provide exactly four options; correct_answer must match exactly.
+   - Never reveal the answer in the question text.
+
+3. FIND_DIFFERENCE:
+   - visual_a and visual_b: two emoji grids, 3 rows x 5 emojis each,
+     identical except for ONE changed emoji.
+   - Ask "Which row contains the difference?" with four options:
+     ["Row 1", "Row 2", "Row 3", "No difference"].
+   - correct_answer must match one option exactly.   
+   
+
+4. RIDDLE:
+   - Give one clear riddle.
+   - Provide a short answer.
+
+
+5. PUZZLE:
+   - Give enough information to solve the puzzle.
+   - Do not make the answer ambiguous.
+
+
+6. TRUE_FALSE:
+   - options must be ["True", "False"].
+   - correct_answer must be either "True" or "False".
+
+
+7. WORD_SCRAMBLE:
+   - Give a scrambled word in the question.
+   - correct_answer must be the correctly arranged word.
+
+
+8. MATCHING:
+   - Give a simple matching challenge.
+   - Explain the expected answer format in the question.
+
+
+9. SPOT_ODD:
+   - Give four options.
+   - Ask the player to identify the odd one out.
+   - correct_answer must exactly match one option.
+
+
+10. DETECTIVE:
+    - Give a short mystery with enough clues to solve it.
+    - Ask one clear question.
+
+
+11. For text answers, include reasonable alternative spellings
+    or answer forms in accepted_answers.
+
+
+12. Keep questions age-appropriate and relevant to the selected topic.
+
+
+13. Do not reveal answers in the question text.
+
+
+14. Return ONLY valid JSON. Do not include Markdown or explanations
+    outside the JSON.
+
+
+Use this exact structure:
+
+
+{{
+  "questions": [
+    {{
+      "title": "Question title",
+      "question_type": "mcq",
+      "question": "Question text",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correct_answer": "Option B",
+      "accepted_answers": [],
+      "hint": "Helpful hint",
+      "explanation": "Explanation of the answer",
+      "image_search": "",
+      "visual_a": "",
+      "visual_b": ""
+    }}
+  ]
+}}
+"""
+
+
+        with st.spinner("🔍 Preparing your detective challenge..."):
+
+
+            try:
+                content = generate_content(prompt)
+                questions = parse_game_questions(content)
+
+
+                
+                # Retrieve real images for image questions
+                for q in questions:
+
+                    q["image_data"] = None
+
+                    if q["question_type"] == "image":
+
+                        search_query = q.get(
+                            "image_search", ""
+                        ).strip()
+
+                        # Fallback if Gemini returns an empty search query
+                        if not search_query:
+                            search_query = q.get("question", "")
+
+                        with st.spinner("🖼️ Finding your mystery image..."):
+
+                            q["image_data"] = find_image(
+                                search_query
+                            )
+
+                        if q["image_data"] is None:
+                            st.warning(
+                                f"No image found for: {search_query}"
+                            )
+
+
+                st.session_state.game_questions = questions
+                st.session_state.game_index = 0
+                st.session_state.game_answered = False
+                st.session_state.game_feedback = ""
+                st.session_state.game_hint_visible = False
+                st.session_state.game_finished = False
+
+
+                st.session_state.game_category = selected_category
+                st.session_state.game_topic = selected_topic
+                st.session_state.game_activity = selected_activity
+
+
+                st.session_state.game_round += 1
+
+
+                st.rerun()
+
+
+            except Exception as e:
+                st.error(f"Could not generate the challenge: {e}")
+
+
+    # ---------------- COMPLETION SCREEN ----------------
+
+
+    if st.session_state.game_finished:
+
+
+        st.balloons()
+        st.success("🏆 Investigation Completed!")
+
+
+        st.write(
+            f"Correct answers in your account: "
+            f"{st.session_state.correct}"
+        )
+
+
+        st.write(
+            f"Incorrect answers in your account: "
+            f"{st.session_state.wrong}"
+        )
+
+
+        if st.button("🔄 Play Another Challenge"):
+
+
+            st.session_state.game_questions = []
+            st.session_state.game_index = 0
+            st.session_state.game_answered = False
+            st.session_state.game_feedback = ""
+            st.session_state.game_hint_visible = False
+            st.session_state.game_finished = False
+
+
+            st.rerun()
+
+
+
+    # ---------------- DISPLAY ONE QUESTION AT A TIME ----------------
+
+    elif st.session_state.game_questions:
+
+        questions = st.session_state.game_questions
+        index = st.session_state.game_index
+
+        # Safety check
+        if index >= len(questions):
+            st.session_state.game_finished = True
+            st.rerun()
+
+        else:
+
+            # Get current question
+            q = questions[index]
+
+            # Define question type before using it
+            question_type = q.get(
+                "question_type", ""
+            ).strip().lower()
+
+            st.divider()
+
+            st.progress(
+                (index + 1) / len(questions),
+                text=f"Question {index + 1} of {len(questions)}"
+            )
+
+            st.subheader(f"🕵️ {q.get('title', 'Detective Challenge')}")
+
+            # ---------- 1. VISUAL FIRST ----------
+            if question_type == "image":
+                image_data = q.get("image_data")
+
+                if image_data and image_data.get("bytes"):
+                    st.image(
+                        BytesIO(image_data["bytes"]),
+                        caption=image_data.get("title", "Mystery Image"),
+                        use_container_width=True
+                    )
+                    with st.expander("📸 Image Credits"):
+                        st.write(f"**Artist:** {image_data.get('artist', 'Unknown')}")
+                        st.write(f"**License:** {image_data.get('license', 'Unknown')}")
+                        st.markdown(f"[Original]({image_data['source']})")
+                else:
+                    show_emoji_card(q.get("visual_a"),
+                                    "🖼️ Photo unavailable – study this clue")
+                    if st.button("🔄 Retry Image",
+                                 key=f"retry_image_{st.session_state.game_round}_{index}"):
+                        q["image_data"] = find_image(
+                            q.get("image_search", "") or q.get("question", ""))
+                        st.rerun()
+
+            elif question_type == "emoji_scene":
+                show_emoji_card(q.get("visual_a"), "🔍 Study the scene")
+
+            elif question_type == "find_difference":
+                col1, col2 = st.columns(2)
+                with col1:
+                    show_emoji_card(q.get("visual_a"), "🔍 Picture A")
+                with col2:
+                    show_emoji_card(q.get("visual_b"), "🔍 Picture B")
+
+            # ---------- 2. QUESTION BELOW THE PICTURE ----------
+            st.markdown(f"#### ❓ {q.get('question', '')}")
+
+            # ---------------- ANSWER INPUT ----------------
+
+            answer = None
+
+            if not st.session_state.game_answered:
+
+                if question_type in [
+                    "mcq", "true_false", "spot_odd",
+                    "image", "emoji_scene", "find_difference"
+                ]:
+
+                    options = q.get("options", [])
+
+                    if options:
+                        answer = st.radio(
+                            "Choose your answer:",
+                            options,
+                            index=None,
+                            key=f"answer_{st.session_state.game_round}_{index}"
+                        )
+                    else:
+                        st.error("This question has no answer options.")
+
+                else:
+                    answer = st.text_input(
+                        "Enter your answer:",
+                        key=f"answer_{st.session_state.game_round}_{index}",
+                        placeholder="Type your answer here..."
+                    )
+
+                # ---------------- HINT ----------------
+
+                if st.button(
+                    "💡 Reveal Hint",
+                    key=f"hint_{st.session_state.game_round}_{index}"
+                ):
+                    if not st.session_state.game_hint_visible:
+                        st.session_state.game_hint_visible = True
+                        st.session_state.hints_used += 1
+
+                if st.session_state.game_hint_visible:
+                    st.info(f"💡 Hint: {q.get('hint', 'No hint available.')}")
+
+                # ---------------- SUBMIT ANSWER ----------------
+
+                if st.button(
+                    "✅ Submit Answer",
+                    use_container_width=True,
+                    key=f"submit_{st.session_state.game_round}_{index}"
+                ):
+
+                    if answer is None or not str(answer).strip():
+                        st.warning("Please enter or select an answer.")
+
+                    elif st.session_state.hearts <= 0:
+                        st.warning(
+                            "You have no hearts remaining. "
+                            "Please wait for regeneration."
+                        )
+
+                    else:
+                        correct_answer = str(
+                            q.get("correct_answer", "")
+                        ).strip().lower()
+
+                        accepted_answers = [
+                            str(a).strip().lower()
+                            for a in q.get("accepted_answers", [])
+                        ]
+                        accepted_answers.append(correct_answer)
+
+                        player_answer = str(answer).strip().lower()
+                        is_correct = player_answer in accepted_answers
+
+                        st.session_state.game_answered = True
+
+                        if is_correct:
+                            st.session_state.game_feedback = "correct"
+                            st.session_state.correct += 1
+                            st.session_state.xp += 20
+                            st.session_state.coins += 10
+                            st.session_state.level = (
+                                st.session_state.xp // 100 + 1
+                            )
+                        else:
+                            st.session_state.game_feedback = "incorrect"
+                            st.session_state.wrong += 1
+                            lose_heart()
+
+                        st.rerun()
+
+            # ---------------- REVEAL RESULT ----------------
+
+            else:
+
+                if st.session_state.game_feedback == "correct":
+                    st.success(
+                        "🎉 Correct answer! Excellent detective work! "
+                        "+20 XP and +10 coins."
+                    )
+                else:
+                    st.error("❌ Not quite right. One heart has been lost.")
+
+                st.markdown(
+                    f"**Correct Answer:** {q.get('correct_answer', '')}"
+                )
+
+                st.info(
+                    f"📖 **Explanation:** "
+                    f"{q.get('explanation', 'No explanation available.')}"
+                )
+
+                # ---------------- NEXT QUESTION ----------------
+
+                if index < len(questions) - 1:
+
+                    if st.button(
+                        "➡️ Next Question",
+                        use_container_width=True,
+                        key=f"next_{st.session_state.game_round}_{index}"
+                    ):
+                        st.session_state.game_index += 1
+                        st.session_state.game_answered = False
+                        st.session_state.game_feedback = ""
+                        st.session_state.game_hint_visible = False
+                        st.rerun()
+
+                else:
+
+                    if st.button(
+                        "🏆 Complete Investigation",
+                        use_container_width=True,
+                        key=f"complete_{st.session_state.game_round}"
+                    ):
+                        st.session_state.game_finished = True
+                        st.rerun()
+
+    else:
+
+        st.info(
+            "🎮 Choose your category, topic and activity, "
+            "then click GENERATE CHALLENGE to begin!"
+        )
+
+# ---------------- DETECTIVE CHAT ----------------
+
+
+elif page == "💬 Detective Chat":
+
+
+    st.title("💬 Ask the AI Detective")
+
+
+    if not st.session_state.current_case:
+        st.info("Generate a mystery case first to begin investigating.")
+    else:
+        st.markdown("### Your Current Investigation")
+
+
+        for message in st.session_state.chat_history:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+
+        question = st.chat_input("Ask the detective about your clues...")
+
+
+        if question:
+            st.session_state.chat_history.append({
+                "role": "user",
+                "content": question
+            })
+
+
+            with st.chat_message("user"):
+                st.markdown(question)
+
+
+            with st.chat_message("assistant"):
+                with st.spinner("Examining the evidence..."):
+
+
+                    chat_prompt = f"""
+                    You are the MysteryBox AI detective assistant.
+
+
+                    Current case:
+                    {st.session_state.current_case}
+
+
+                    Previous conversation:
+                    {st.session_state.chat_history[:-1]}
+
+
+                    Player question:
+                    {question}
+
+
+                    Explain clues and guide the investigation.
+                    Do not reveal the final solution unless explicitly asked.
+                    Do not invent evidence.
+                    """
+
+
+                    answer = generate_content(chat_prompt)
+                    st.markdown(answer)
+
+
+            st.session_state.chat_history.append({
+                "role": "assistant",
+                "content": answer
+            })
+
+
+# ---------------- DASHBOARD ----------------
+
+
+elif page == "🏆 My Dashboard":
+
+
+    st.title("🏆 Detective Dashboard")
+    st.subheader("Your investigation progress")
+
+
+    col1, col2, col3 = st.columns(3)
+
+
+    col1.metric("⭐ Total XP", st.session_state.xp)
+    col2.metric("🪙 Coins", st.session_state.coins)
+    col3.metric("🏅 Level", st.session_state.level)
+
+
+    col1, col2, col3 = st.columns(3)
+
+
+    col1.metric("❤️ Hearts", st.session_state.hearts)
+    col2.metric("✅ Correct", st.session_state.correct)
+    col3.metric("❌ Incorrect", st.session_state.wrong)
+
+
+    st.progress(
+        (st.session_state.xp % 100) / 100,
+        text="Progress towards next level"
+    )
+
+
+    st.markdown("### 🔍 Detective Statistics")
+
+
+    total = st.session_state.correct + st.session_state.wrong
+
+
+    accuracy = (
+        st.session_state.correct / total * 100
+        if total else 0
+    )
+
+
+    st.write(f"Answer accuracy: {accuracy:.1f}%")
+    st.write(f"Hints used: {st.session_state.hints_used}")
+
+
+st.divider()
+
+
+st.caption("🕵️ MysteryBox AI | Every clue brings you closer to the truth.")
+
+
+
