@@ -1,9 +1,14 @@
+
 import os
 import random
 import json
 import re
 import requests
 import pandas as pd
+import streamlit as st
+import database as db
+import streamlit.components.v1 as components
+
 import streamlit as st
 import database as db
 import streamlit.components.v1 as components
@@ -21,10 +26,12 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
 
 
+
 # ---------------- CONFIGURATION ----------------
 
 
 load_dotenv(override=True)
+
 
 
 st.set_page_config(
@@ -35,10 +42,12 @@ st.set_page_config(
 )
 
 
+
 # ---------------- AI CONNECTION ----------------
 
 
 api_key = os.getenv("GOOGLE_API_KEY")
+
 
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip().lower()
 
