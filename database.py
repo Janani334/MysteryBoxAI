@@ -4,12 +4,12 @@ import hashlib
 import hmac
 import os
 import json
-import sqlite3, database
-from datetime import datetime
+
+import secrets
+from datetime import datetime, timedelta 
 
 
-print(database.DB_NAME)
-print([r[1] for r in sqlite3.connect(database.DB_NAME).execute("PRAGMA table_info(players)")])
+
 
 DB_NAME = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -19,18 +19,14 @@ DB_NAME = os.path.join(
 
 # ---------------- DATABASE CONNECTION ----------------
 
-_schema_ready = False
+
 
 def get_connection():
-    global _schema_ready
-    if not _schema_ready:
-        _schema_ready = True      # set first, because create_tables calls get_connection
-        create_tables()
-        create_review_table()
+    
 
     conn = sqlite3.connect(DB_NAME, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")   # better for many simultaneous users
+    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -74,7 +70,7 @@ def create_tables():
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS players (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
+               username TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
             hearts INTEGER DEFAULT 5,
             xp INTEGER DEFAULT 0,
@@ -99,7 +95,8 @@ def create_tables():
         "profile_pic": "BLOB",
         "last_heart_lost": "TEXT",
         "completed_levels": "INTEGER DEFAULT 0",
-        "terms_accepted_at": "TEXT"
+        "terms_accepted_at": "TEXT",
+        "hide_from_board": "INTEGER DEFAULT 0"
     }
 
 
@@ -183,8 +180,12 @@ def register_player(username, email, password):
         conn.commit()
         return True, "Registration successful!"
 
-    except sqlite3.IntegrityError:
-        return False, "Username or email already exists."
+    except sqlite3.IntegrityError as e:
+        print("REGISTER ERROR:", e)          # shows in your terminal
+        return False, f"Registration failed: {e}"
+
+    # except sqlite3.IntegrityError:
+    #     return False, "Username or email already exists."
 
     finally:
         conn.close()
@@ -300,6 +301,7 @@ def get_all_players():
             p.correct,
             p.wrong,
             p.created_at,
+            COUNT(a.id) AS total_logins,
             MAX(a.login_time) AS last_login
         FROM players p
         LEFT JOIN login_activity a
@@ -421,13 +423,7 @@ def load_game_progress(username):
         bool(result["game_finished"])
     )
 
-
-# ---------------- INITIALIZE ----------------
-
-create_tables()
-
-
-# ---------------- TERMS ACCEPTANCE ----------------
+ # ---------------- TERMS ACCEPTANCE ----------------
 
 def ensure_terms_column(conn):
     columns = {
@@ -500,13 +496,23 @@ def get_reviews():
     return [dict(row) for row in rows]
 
 
-create_review_table()
 
 
-create_tables()
+def get_leaderboard(limit=50):
+    conn = get_connection()
+
+    rows = conn.execute("""
+        SELECT username, level, xp, correct, wrong
+        FROM players
+        WHERE COALESCE(hide_from_board, 0) = 0
+        ORDER BY xp DESC, correct DESC
+        LIMIT ?
+    """, (limit,)).fetchall()
+
+    conn.close()
+    return [dict(row) for row in rows]
 
 
-print("DATABASE PATH:", os.path.abspath(DB_NAME))
 
 def check_players():
     conn = get_connection()
@@ -521,6 +527,105 @@ def check_players():
         print(dict(player))
 
     conn.close()
+
+
+def set_leaderboard_hidden(username, hidden):
+    conn = get_connection()
+
+    conn.execute("""
+        UPDATE players
+        SET hide_from_board = ?
+        WHERE username = ?
+    """, (1 if hidden else 0, username))
+
+    conn.commit()
+    conn.close()
+
+
+def get_hidden_players():
+    conn = get_connection()
+
+    rows = conn.execute("""
+        SELECT username, level, xp
+        FROM players
+        WHERE COALESCE(hide_from_board, 0) = 1
+        ORDER BY username
+    """).fetchall()
+
+    conn.close()
+    return [dict(row) for row in rows]
+
+def delete_player(username):
+    conn = get_connection()
+
+    conn.execute("DELETE FROM players WHERE username = ?", (username,))
+    conn.execute("DELETE FROM game_progress WHERE username = ?", (username,))
+
+    conn.execute("DELETE FROM login_activity WHERE username = ?", (username,))
+    conn.execute("DELETE FROM sessions WHERE username = ?", (username,))
+    conn.commit()
+    conn.close()
+
+
+def create_sessions_table():
+    conn = get_connection()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def create_session(username, days=30):
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    expires = (datetime.now() + timedelta(days=days)).isoformat()
+
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO sessions (token_hash, username, expires_at) VALUES (?, ?, ?)",
+        (token_hash, username, expires)
+    )
+    conn.commit()
+    conn.close()
+    return token
+
+
+def get_user_from_token(token):
+    if not token:
+        return None
+    token_hash = hashlib.sha256(str(token).encode()).hexdigest()
+
+    conn = get_connection()
+    row = conn.execute("""
+        SELECT s.username, s.expires_at
+        FROM sessions s
+        JOIN players p ON p.username = s.username
+        WHERE s.token_hash = ?
+    """, (token_hash,)).fetchone()
+    conn.close()
+
+    if row and datetime.fromisoformat(row["expires_at"]) > datetime.now():
+        return row["username"]
+    return None
+
+
+def delete_session(token):
+    if not token:
+        return
+    token_hash = hashlib.sha256(str(token).encode()).hexdigest()
+    conn = get_connection()
+    conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+    conn.commit()
+    conn.close()    
+
+create_tables()
+create_review_table()
+create_sessions_table()
 
 
 if __name__ == "__main__":

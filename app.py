@@ -3,10 +3,14 @@ import random
 import json
 import re
 import requests
+import pandas as pd
 import streamlit as st
 import database as db
 import streamlit.components.v1 as components
 
+import time
+from PIL import Image, ImageOps
+from streamlit_cookies_controller import CookieController
 
 from io import BytesIO
 from pathlib import Path
@@ -80,6 +84,17 @@ def load_user_progress(username):
         )
 
 
+cookie_controller = CookieController()
+
+if not st.session_state.current_user and not st.session_state.get("logged_out"):
+    saved_token = cookie_controller.get("mb_token")
+    saved_user = db.get_user_from_token(saved_token)
+
+    if saved_user:
+        st.session_state.current_user = saved_user
+        load_user_progress(saved_user)
+        st.rerun()
+
 if not st.session_state.current_user:
 
     st.title("🕵️ Welcome to MysteryBox AI")
@@ -117,17 +132,24 @@ if not st.session_state.current_user:
 
             if username:
 
+
                 db.record_login(username)
 
+                token = db.create_session(username)
+                cookie_controller.set(
+                    "mb_token", token, max_age=30 * 24 * 3600
+                )
+
                 st.session_state.current_user = username
+                st.session_state.logged_out = False
 
                 load_user_progress(username)
 
-                db.record_login(username)
 
                 st.success("Login successful!")
+                time.sleep(1)
                 st.rerun()
-
+                
             else:
                 st.error("Invalid Gmail/username or password.")
 
@@ -208,8 +230,7 @@ if not st.session_state.current_user:
 
                 if success:
 
-                    db.accept_terms(new_username)
-
+                    
                     st.success(
                         "Account created! Please log in."
                     )
@@ -1267,6 +1288,50 @@ update_hearts()
 with st.sidebar:
     st.markdown("# 🕵️ MysteryBox AI")
     st.caption("THE DIGITAL DETECTIVE AGENCY")
+
+    st.markdown(
+        "<style>section[data-testid='stSidebar'] img "
+        "{border-radius:50%; object-fit:cover;}</style>",
+        unsafe_allow_html=True
+    )
+
+    me = db.get_player_details(st.session_state.current_user)
+
+    if me and me.get("profile_pic"):
+        st.image(me["profile_pic"], width=110)
+    else:
+        st.markdown(
+            "<div style='font-size:64px;text-align:center'>🕵️</div>",
+            unsafe_allow_html=True
+        )
+
+    st.markdown(f"**{st.session_state.current_user}**")
+
+    with st.expander("⚙️ Profile"):
+        uploaded = st.file_uploader(
+            "Profile picture", type=["png", "jpg", "jpeg"], key="pfp_upload"
+        )
+
+        if uploaded and st.button("💾 Save picture"):
+            img = Image.open(uploaded).convert("RGB")
+            img = ImageOps.fit(img, (256, 256))
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            db.update_profile_picture(
+                st.session_state.current_user, buf.getvalue()
+            )
+            st.rerun()
+
+    if st.button("🚪 Logout", use_container_width=True):
+        db.delete_session(cookie_controller.get("mb_token"))
+        cookie_controller.remove("mb_token")
+
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+
+        st.session_state.logged_out = True
+        time.sleep(1)
+        st.rerun()
     
     st.divider()
 
@@ -1299,7 +1364,8 @@ with st.sidebar:
                 st.audio(
                     audio_path.read_bytes(),
                     format="audio/mp3",
-                    loop=True
+                    loop=True,
+                    autoplay=True
                 )
             else:
                 st.warning("Default music file not found.")
@@ -1314,14 +1380,27 @@ with st.sidebar:
 
             if music_url:
 
-                if music_url.startswith(("https://", "http://")):
-                    st.audio(
-                        music_url,
-                        loop=True
-                    )
-                else:
-                    st.warning("Please enter a valid audio URL.")
+                url = music_url.strip()
 
+                if "youtube.com" in url or "youtu.be" in url:
+                    st.video(url, loop=True)
+
+                elif "open.spotify.com" in url:
+                    embed = re.sub(
+                        r"open\.spotify\.com/(intl-[a-z]+/)?(?!embed/)",
+                        "open.spotify.com/embed/",
+                        url,
+                        count=1
+                    )
+                    components.iframe(embed, height=152)
+
+                elif url.startswith(("https://", "http://")):
+                    st.audio(url, loop=True, autoplay=True)
+
+                else:
+                    st.warning("Please enter a valid URL.")
+                
+                
     else:
         st.caption("🔇 Background music is OFF")
 
@@ -1342,7 +1421,8 @@ with st.sidebar:
         "📁 Mystery Cases",
         "🎮 Game Zone",
         "💬 Detective Chat",
-        "🏆 My Dashboard"
+        "🏆 My Dashboard",
+        "🏅 Leaderboard"
     ]
 
     is_admin = (
@@ -1353,7 +1433,12 @@ with st.sidebar:
     if is_admin:
         menu_items.append("🛡️ Admin Panel")
 
-    page = st.radio("INVESTIGATION MENU", menu_items)
+ 
+    saved_page = st.query_params.get("page")
+    start_index = menu_items.index(saved_page) if saved_page in menu_items else 0
+
+    page = st.radio("INVESTIGATION MENU", menu_items, index=start_index)
+    st.query_params["page"] = page
 
 
     
@@ -2188,6 +2273,69 @@ elif page == "🏆 My Dashboard":
     st.write(f"Hints used: {st.session_state.hints_used}")
 
 
+# ---------------- LEADERBOARD ----------------
+
+elif page == "🏅 Leaderboard":
+
+    st.title("🏅 Detective Leaderboard")
+    st.caption("Top detectives ranked by XP. Updates automatically every 10 seconds.")
+
+    @st.fragment(run_every="10s")
+    def show_leaderboard():
+        board = db.get_leaderboard()
+
+        rows = [
+            {
+                "Rank": i,
+                "Detective": p["username"],
+                "Level": p["level"],
+                "XP": p["xp"],
+                "Correct": p["correct"],
+                "Wrong": p["wrong"]
+            }
+            for i, p in enumerate(board, start=1)
+        ]
+
+        if rows:
+            st.table(pd.DataFrame(rows).set_index("Rank"))
+        else:
+            st.info("No players on the leaderboard yet.")
+
+    show_leaderboard()
+
+    # ---------- ADMIN ONLY: normal users never see this ----------
+    if is_admin:
+        st.divider()
+        st.subheader("🛡️ Admin only: delete a row")
+
+        names = [
+            p["username"] for p in db.get_leaderboard(1000)
+            if p["username"].lower() != ADMIN_USERNAME
+        ]
+
+        if names:
+            target = st.selectbox("Select player", names, key="lb_delete_choice")
+
+            sure = st.checkbox(
+                f"I understand {target} will be deleted permanently",
+                key="lb_delete_sure"
+            )
+
+            if st.button("🗑️ Delete this row"):
+                if not is_admin:
+                    st.error("Access denied.")
+                elif sure:
+                    db.delete_player(target)
+                    st.toast(f"{target} was deleted.")
+                    st.rerun()
+                else:
+                    st.warning("Tick the confirmation box first.")
+        else:
+            st.info("No other players to delete.")    
+
+
+
+
 # ---------------- ADMIN PANEL ----------------
 
 elif page == "🛡️ Admin Panel":
@@ -2198,8 +2346,8 @@ elif page == "🛡️ Admin Panel":
 
     st.title("🛡️ Admin Panel")
 
-    players_tab, history_tab = st.tabs(
-        ["👥 Players", "🕒 Login History"]
+    players_tab, history_tab, board_tab = st.tabs(
+        ["👥 Players", "🕒 Login History", "🏅 Leaderboard Control"]
     )
 
     with players_tab:
@@ -2212,7 +2360,72 @@ elif page == "🛡️ Admin Panel":
         st.metric("Total logins", len(history))
         st.dataframe(history, use_container_width=True)
 
+    with board_tab:
+        st.subheader("Remove a player from the leaderboard")
 
+        st.divider()
+        st.subheader("⚠️ Delete a player permanently")
+
+        all_names = [
+            p["username"] for p in db.get_all_players()
+            if p["username"].lower() != ADMIN_USERNAME
+        ]
+
+        if all_names:
+            to_delete = st.selectbox(
+                "Select player to delete", all_names, key="delete_choice"
+            )
+
+            confirm_text = st.text_input(
+                f"Type  {to_delete}  to confirm deletion",
+                key="delete_confirm"
+            )
+
+            if st.button("🗑️ DELETE PLAYER PERMANENTLY"):
+                if confirm_text.strip() == to_delete:
+                    db.delete_player(to_delete)
+                    st.toast(f"{to_delete} was deleted.")
+                    st.rerun()
+                else:
+                    st.error("The typed name does not match. Nothing was deleted.")
+        else:
+            st.info("No other players to delete.")
+
+        visible = [p["username"] for p in db.get_leaderboard(1000)]
+
+        if visible:
+            chosen = st.selectbox("Select player", visible, key="hide_choice")
+
+            if st.button("🚫 Remove from leaderboard"):
+                db.set_leaderboard_hidden(chosen, True)
+                st.toast(f"{chosen} removed from the leaderboard.")
+                st.rerun()
+        else:
+            st.info("No visible players on the leaderboard.")
+
+        st.divider()
+        st.subheader("Hidden players")
+
+        hidden = db.get_hidden_players()
+
+        if hidden:
+            restore = st.selectbox(
+                "Select player to restore",
+                [p["username"] for p in hidden],
+                key="restore_choice"
+            )
+
+            if st.button("♻️ Show on leaderboard again"):
+                db.set_leaderboard_hidden(restore, False)
+                st.toast(f"{restore} is back on the leaderboard.")
+                st.rerun()
+
+            st.dataframe(hidden, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No hidden players.")
+
+
+db.update_last_activity(st.session_state.current_user)
 save_current_progress()
 
 
