@@ -90,21 +90,28 @@ def create_tables():
     }
 
     
+    # Add missing columns without deleting existing data
     new_columns = {
         "email": "TEXT",
         "profile_pic": "BLOB",
         "last_heart_lost": "TEXT",
         "completed_levels": "INTEGER DEFAULT 0",
-        "terms_accepted_at": "TEXT",
-        "hide_from_board": "INTEGER DEFAULT 0"
+        "terms_accepted_at": "TEXT"
     }
 
+    existing_columns = {
+        row["name"]
+        for row in cursor.execute(
+            "PRAGMA table_info(players)"
+        ).fetchall()
+    }
 
     for column, data_type in new_columns.items():
         if column not in existing_columns:
             cursor.execute(
                 f"ALTER TABLE players ADD COLUMN {column} {data_type}"
             )
+
 
     cursor.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS idx_players_email
