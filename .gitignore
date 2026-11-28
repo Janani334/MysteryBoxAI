@@ -5,3 +5,13 @@ mysterybox.db-wal
 mysterybox.db-shm
 __pycache__/
 .ipynb_checkpoints/
+
+
+.env
+.streamlit/
+app_backup.py
+mysterybox.db
+mysterybox.db-wal
+mysterybox.db-shm
+__pycache__/
+.vscode/
