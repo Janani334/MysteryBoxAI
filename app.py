@@ -2,16 +2,17 @@
 import os
 import random
 import json
+import hmac
 import re
 import requests
 import pandas as pd
-import streamlit as st
-import database as db
-import streamlit.components.v1 as components
+
 
 import streamlit as st
 import database as db
 import streamlit.components.v1 as components
+
+
 
 import time
 from PIL import Image, ImageOps
@@ -50,6 +51,7 @@ api_key = os.getenv("GOOGLE_API_KEY")
 
 
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip().lower()
+ADMIN_PASSCODE = os.getenv("ADMIN_PASSCODE", "").strip()
 
 
 if not api_key:
@@ -95,58 +97,66 @@ def load_user_progress(username):
 
 cookie_controller = CookieController()
 
+
+def google_user_email():
+    """Returns the Google email if the visitor signed in with Google."""
+    try:
+        if st.user.is_logged_in:
+            return getattr(st.user, "email", None)
+    except Exception:
+        pass
+    return None
+
+
 if not st.session_state.current_user and not st.session_state.get("logged_out"):
     saved_token = cookie_controller.get("mb_token")
     saved_user = db.get_user_from_token(saved_token)
 
     if saved_user:
+        db.record_login(saved_user)
         st.session_state.current_user = saved_user
         load_user_progress(saved_user)
         st.rerun()
+
+
+
+    # ---------- ADMIN TAB (same indent as login_tab / signup_tab) ----------
 
 if not st.session_state.current_user:
 
     st.title("🕵️ Welcome to MysteryBox AI")
     st.subheader("Your detective journey starts here!")
 
-    login_tab, signup_tab = st.tabs([
-        "🔐 Login",
-        "📝 Create Account"
-    ])
+    login_tab, signup_tab, admin_tab = st.tabs(
+        ["🔐 Login", "📝 Create Account", "🛡️ Admin Login"]
+    )
 
+    # ---------------- NORMAL LOGIN ----------------
     with login_tab:
 
         with st.form("login_form"):
 
-            login_id = st.text_input(
-                "Gmail or Username"
-            )
-
-            login_password = st.text_input(
-                "Password",
-                type="password"
-            )
+            login_id = st.text_input("Gmail or Username")
+            login_password = st.text_input("Password", type="password")
 
             login_button = st.form_submit_button(
-                "LOGIN",
-                use_container_width=True
+                "LOGIN", use_container_width=True
             )
 
         if login_button:
 
-            username = db.authenticate_player(
-                login_id,
-                login_password
-            )
+            username = db.authenticate_player(login_id, login_password)
 
-            if username:
+            if username and ADMIN_USERNAME and username.lower() == ADMIN_USERNAME:
+                st.error("Invalid Gmail/username or password.")
 
+            elif username:
 
                 db.record_login(username)
 
-                token = db.create_session(username)
+                token = db.create_session(username, days=365)
                 cookie_controller.set(
-                    "mb_token", token, max_age=30 * 24 * 3600
+                    "mb_token", token, max_age=365 * 24 * 3600
                 )
 
                 st.session_state.current_user = username
@@ -158,10 +168,13 @@ if not st.session_state.current_user:
                 st.success("Login successful!")
                 time.sleep(1)
                 st.rerun()
-                
+
             else:
                 st.error("Invalid Gmail/username or password.")
 
+        st.caption("By continuing you accept the Terms and Conditions.")
+
+    # ---------------- CREATE ACCOUNT ----------------
     with signup_tab:
 
         st.markdown("### 📝 Create Your Detective Account")
@@ -169,26 +182,15 @@ if not st.session_state.current_user:
         with st.form("signup_form"):
 
             new_email = st.text_input(
-                "Gmail Address",
-                placeholder="example@gmail.com"
+                "Gmail Address", placeholder="example@gmail.com"
             )
-
-            new_username = st.text_input(
-                "Choose Username"
-            )
-
-            new_password = st.text_input(
-                "Create Password",
-                type="password"
-            )
-
-            confirm_password = st.text_input(
-                "Confirm Password",
-                type="password"
-            )
+            new_username = st.text_input("Choose Username")
+            new_password = st.text_input("Create Password", type="password")
+            confirm_password = st.text_input("Confirm Password", type="password")
 
             with st.expander("📜 Terms and Conditions"):
 
+                
                 st.markdown("""
                 **MysteryBox AI – Terms and Conditions**
 
@@ -208,8 +210,7 @@ if not st.session_state.current_user:
             )
 
             signup_button = st.form_submit_button(
-                "CREATE ACCOUNT",
-                use_container_width=True
+                "CREATE ACCOUNT", use_container_width=True
             )
 
         if signup_button:
@@ -232,22 +233,79 @@ if not st.session_state.current_user:
             else:
 
                 success, message = db.register_player(
-                    new_username,
-                    new_email,
-                    new_password
+                    new_username, new_email, new_password
                 )
 
                 if success:
-
-                    
-                    st.success(
-                        "Account created! Please log in."
-                    )
-
+                    st.success("Account created! Please log in.")
                 else:
                     st.error(message)
 
-    st.stop()
+    # ---------------- ADMIN LOGIN ----------------
+
+
+    with admin_tab:
+
+        st.markdown("### 🛡️ Admin Login")
+        st.caption("Only for the app owner.")
+
+        with st.form("admin_login_form"):
+
+            admin_id = st.text_input("Admin username or Gmail")
+            admin_password = st.text_input("Admin password", type="password")
+
+            admin_passcode = ""
+
+            if ADMIN_PASSCODE:
+                admin_passcode = st.text_input("Admin passcode", type="password")
+
+            admin_button = st.form_submit_button(
+                "ADMIN LOGIN", use_container_width=True
+            )
+
+        if admin_button:
+
+            username = db.authenticate_player(admin_id, admin_password)
+
+            passcode_ok = (
+                not ADMIN_PASSCODE
+                or hmac.compare_digest(
+                    admin_passcode.encode(), ADMIN_PASSCODE.encode()
+                )
+            )
+
+            if not ADMIN_USERNAME:
+                st.error("ADMIN_USERNAME is empty in .env. Add it and restart Streamlit.")
+
+            elif not username:
+                st.error("Wrong username/Gmail or password.")
+
+            elif username.lower() != ADMIN_USERNAME:
+                st.error(
+                    f"This account's username is '{username}', but "
+                    f"ADMIN_USERNAME in .env is '{ADMIN_USERNAME}'. "
+                    "They must match exactly."
+                )
+
+            elif not passcode_ok:
+                st.error("Wrong admin passcode.")
+
+            else:
+                db.record_login(username)
+
+                token = db.create_session(username, days=365)
+                cookie_controller.set(
+                    "mb_token", token, max_age=365 * 24 * 3600
+                )
+
+                st.session_state.current_user = username
+                st.session_state.logged_out = False
+                load_user_progress(username)
+                st.success("Welcome back, Admin!")
+                time.sleep(1)
+                st.rerun()
+
+    st.stop()                
 
 # ---------------- CATEGORY SYSTEM ----------------
 
@@ -414,6 +472,65 @@ def reward_player(correct):
 
     save_current_progress()
 
+
+# ---------------- EVENTS: NOTIFICATIONS + SOUND + SPARKLES ----------------
+
+def queue_event(name):
+    """Remember an event; it is shown at the end of the page run."""
+    events = st.session_state.get("pending_events", [])
+    events.append(name)
+    st.session_state.pending_events = events
+
+
+def show_pending_events():
+    events = st.session_state.get("pending_events", [])
+
+    if not events:
+        return
+
+    st.session_state.pending_events = []
+
+    sfx = bool(st.session_state.get("sfx_enabled", True))
+
+    for event in events:
+
+        if event == "heart_lost":
+            hearts = st.session_state.hearts
+
+            if hearts <= 0:
+                message = "💔 Aww! No hearts left. A new heart comes in 30 minutes."
+            elif hearts == 1:
+                message = "💔 Aww! You lost a heart. Only 1 heart left!"
+            else:
+                message = f"💔 Aww! You lost a heart. {hearts} hearts left."
+
+            st.toast(message, icon="💔")
+
+        elif event == "level_up":
+            message = f"🎉 Level Up! You reached Level {st.session_state.level}!"
+            st.toast(message, icon="🎉")
+
+        elif event == "quest_complete":
+            message = "🏆 Investigation complete! Amazing work, detective!"
+            st.toast(message, icon="🏆")
+
+        else:
+            continue
+
+        components.html(
+            "<script>/*" + str(time.time()) + "*/"
+            "var type = " + json.dumps(event) + ";"
+            "var msg = " + json.dumps(message) + ";"
+            "var sfx = " + json.dumps(sfx) + ";"
+            "var tries = 0;"
+            "(function wait(){"
+            "var P = window.parent;"
+            "if (P.mbFx) { P.mbFx(type, msg, sfx); }"
+            "else if (tries++ < 30) { setTimeout(wait, 150); }"
+            "})();"
+            "</script>",
+            height=0
+        )
 
 # ---------------- AI GENERATION ----------------
 
@@ -1331,16 +1448,28 @@ with st.sidebar:
             )
             st.rerun()
 
-    if st.button("🚪 Logout", use_container_width=True):
-        db.delete_session(cookie_controller.get("mb_token"))
-        cookie_controller.remove("mb_token")
+        if st.button("🚪 Logout", use_container_width=True):
 
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
+            db.delete_session(cookie_controller.get("mb_token"))
 
-        st.session_state.logged_out = True
-        time.sleep(1)
-        st.rerun()
+            try:
+                cookie_controller.remove("mb_token")
+            except Exception:
+                pass
+
+            used_google = google_user_email() is not None
+
+            for key in list(st.session_state.keys()):
+                del st.session_state[key]
+
+            st.session_state.logged_out = True
+            time.sleep(1)
+
+            if used_google:
+                st.logout()
+            else:
+                st.rerun()
+        
     
     st.divider()
 
@@ -1415,6 +1544,23 @@ with st.sidebar:
 
     st.divider()
 
+
+    st.markdown("### 🔊 Sound Controls")
+
+    sfx_enabled = st.toggle(
+        "🔔 Sound Effects ON/OFF",
+        value=True,
+        key="sfx_enabled"
+    )
+
+    master_volume = st.slider(
+        "🔉 Volume",
+        0, 100, 60,
+        key="master_volume"
+    )
+
+    st.divider()
+
     magic_pointer_enabled = st.toggle(
         "✨ Magic Pointer ON/OFF",
         value=True,
@@ -1471,6 +1617,317 @@ components.html(
     height=0
 )
 
+
+# ---------------- SOUND + SPARKLE EFFECTS ----------------
+
+FX_JS = """
+(function () {
+  var P = window.parent;
+  var d = P.document;
+
+  P.__mbVol = cfg.volume;
+
+  /* volume for the background music (all <audio> tags) */
+  function applyVolume() {
+    var list = d.querySelectorAll('audio');
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
+      if (a.getAttribute('data-mbvol') !== String(P.__mbVol)) {
+        a.volume = P.__mbVol;
+        a.setAttribute('data-mbvol', String(P.__mbVol));
+      }
+    }
+  }
+  applyVolume();
+
+  if (!P.__mbVolTimer) {
+    P.__mbVolTimer = setInterval(applyVolume, 700);
+  }
+
+  if (P.mbFx) return;
+
+  var style = d.createElement('style');
+  style.id = 'mb-fx2-style';
+  style.textContent = `
+    .mb-banner {
+      position: fixed; top: 24px; left: 50%;
+      transform: translateX(-50%) translateY(-120px);
+      z-index: 1000001; padding: 14px 28px; border-radius: 999px;
+      font: 700 18px Poppins, sans-serif; color: #fff; text-align: center;
+      max-width: 90vw; pointer-events: none;
+      animation: mbbanner 4s ease forwards;
+    }
+    .mb-banner.mb-sad {
+      background: rgba(120, 15, 60, .92); border: 2px solid #ff7aa8;
+      box-shadow: 0 0 30px rgba(255, 60, 120, .8);
+    }
+    .mb-banner.mb-cheer {
+      background: linear-gradient(90deg, #8e2de2, #ec4899, #f59e0b);
+      border: 2px solid #fff; box-shadow: 0 0 36px rgba(255, 200, 80, .9);
+    }
+    @keyframes mbbanner {
+      0%   { transform: translateX(-50%) translateY(-120px); opacity: 0; }
+      12%  { transform: translateX(-50%) translateY(0); opacity: 1; }
+      85%  { transform: translateX(-50%) translateY(0); opacity: 1; }
+      100% { transform: translateX(-50%) translateY(-120px); opacity: 0; }
+    }
+    .mb-flash {
+      position: fixed; inset: 0; pointer-events: none; z-index: 1000000;
+      box-shadow: inset 0 0 140px rgba(255, 0, 80, .65);
+      animation: mbflash 1s ease-out forwards;
+    }
+    @keyframes mbflash { from { opacity: 1; } to { opacity: 0; } }
+    .mb-fall {
+      position: fixed; top: -50px; z-index: 1000000; pointer-events: none;
+      animation-name: mbfall; animation-timing-function: linear;
+      animation-fill-mode: forwards;
+    }
+    @keyframes mbfall { to { transform: translateY(115vh) rotate(360deg); } }
+    .mb-burst {
+      position: fixed; z-index: 1000000; pointer-events: none;
+      animation: mbburst 1.4s ease-out forwards;
+    }
+    @keyframes mbburst {
+      0%   { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+      100% { opacity: 0; transform: translate(calc(-50% + var(--bx)), calc(-50% + var(--by))) scale(.3) rotate(260deg); }
+    }
+  `;
+  d.head.appendChild(style);
+
+  var ctx = null;
+
+  function audio() {
+    if (!ctx) {
+      var AC = P.AudioContext || P.webkitAudioContext;
+      if (!AC) return null;
+      ctx = new AC();
+    }
+    if (ctx.state === 'suspended') ctx.resume();
+    return ctx;
+  }
+
+  function tone(freq, start, dur, type, vol) {
+    var c = audio();
+    if (!c) return;
+    var o = c.createOscillator();
+    var g = c.createGain();
+    var peak = Math.max((vol || 0.3) * P.__mbVol, 0.0002);
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, c.currentTime + start);
+    g.gain.setValueAtTime(0.0001, c.currentTime + start);
+    g.gain.exponentialRampToValueAtTime(peak, c.currentTime + start + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + start + dur);
+    o.connect(g);
+    g.connect(c.destination);
+    o.start(c.currentTime + start);
+    o.stop(c.currentTime + start + dur + 0.05);
+  }
+
+  function banner(text, cls) {
+    var b = d.createElement('div');
+    b.className = 'mb-banner ' + cls;
+    b.textContent = text;
+    d.body.appendChild(b);
+    setTimeout(function () { b.remove(); }, 4200);
+  }
+
+  function flash() {
+    var f = d.createElement('div');
+    f.className = 'mb-flash';
+    d.body.appendChild(f);
+    setTimeout(function () { f.remove(); }, 1100);
+  }
+
+  function rain(symbols, count) {
+    for (var i = 0; i < count; i++) {
+      (function (n) {
+        setTimeout(function () {
+          var s = d.createElement('span');
+          s.className = 'mb-fall';
+          s.textContent = symbols[Math.floor(Math.random() * symbols.length)];
+          s.style.left = (Math.random() * 100) + 'vw';
+          s.style.fontSize = (18 + Math.random() * 22) + 'px';
+          s.style.animationDuration = (2 + Math.random() * 2) + 's';
+          d.body.appendChild(s);
+          setTimeout(function () { s.remove(); }, 4500);
+        }, n * 60);
+      })(i);
+    }
+  }
+
+  function burst() {
+    var cx = P.innerWidth / 2;
+    var cy = P.innerHeight / 2;
+    var sy = ['✨', '⭐', '🌟', '💫', '🎉', '💖'];
+    for (var i = 0; i < 60; i++) {
+      var s = d.createElement('span');
+      s.className = 'mb-burst';
+      s.textContent = sy[Math.floor(Math.random() * sy.length)];
+      s.style.left = cx + 'px';
+      s.style.top = cy + 'px';
+      s.style.fontSize = (16 + Math.random() * 26) + 'px';
+      var ang = Math.random() * 6.2832;
+      var dist = 120 + Math.random() * (Math.min(P.innerWidth, P.innerHeight) / 2);
+      s.style.setProperty('--bx', (Math.cos(ang) * dist) + 'px');
+      s.style.setProperty('--by', (Math.sin(ang) * dist) + 'px');
+      d.body.appendChild(s);
+      (function (el) { setTimeout(function () { el.remove(); }, 1500); })(s);
+    }
+  }
+
+  P.mbFx = function (type, msg, sfx) {
+    if (type === 'heart_lost') {
+      banner(msg, 'mb-sad');
+      flash();
+      rain(['💔', '💧', '🥀'], 16);
+      if (sfx) {
+        tone(440, 0, 0.28, 'sine', 0.4);
+        tone(370, 0.25, 0.28, 'sine', 0.4);
+        tone(294, 0.5, 0.7, 'triangle', 0.45);
+      }
+    } else {
+      banner(msg, 'mb-cheer');
+      burst();
+      rain(['✨', '⭐', '🎉', '💖', '🌟'], 40);
+      if (sfx) {
+        var notes = [523, 659, 784, 1047, 1319];
+        for (var i = 0; i < notes.length; i++) {
+          tone(notes[i], i * 0.12, 0.35, 'triangle', 0.35);
+        }
+        for (var j = 0; j < 8; j++) {
+          tone(1500 + Math.random() * 1500, 0.6 + j * 0.07, 0.12, 'sine', 0.15);
+        }
+      }
+    }
+  };
+})();
+"""
+
+components.html(
+    "<script>var cfg = "
+    + json.dumps({"volume": master_volume / 100})
+    + ";" + FX_JS + "</script>",
+    height=0
+)
+
+
+# ---------------- AUTO-PLAY DEFAULT MUSIC ----------------
+
+AUTOPLAY_JS = """
+(function () {
+  if (window.__mbMusic) return;
+  window.__mbMusic = true;
+
+  var overlayShown = false;
+
+  function showOverlay() {
+    if (overlayShown) return;
+    overlayShown = true;
+
+    var o = document.createElement('div');
+    o.id = 'mb-music-overlay';
+    o.style.cssText =
+      'position:fixed;inset:0;z-index:2000000;display:flex;' +
+      'align-items:center;justify-content:center;flex-direction:column;' +
+      'background:rgba(15,5,45,.82);backdrop-filter:blur(6px);cursor:pointer;';
+    o.innerHTML =
+      '<div style="font-size:64px">🎵</div>' +
+      '<div style="margin-top:12px;padding:16px 36px;border-radius:999px;' +
+      'font:700 20px Poppins,sans-serif;color:#fff;' +
+      'background:linear-gradient(90deg,#8e2de2,#ec4899,#22d3ee);' +
+      'box-shadow:0 0 30px rgba(236,72,153,.8);">' +
+      'Tap to start the detective music</div>';
+
+    o.addEventListener('click', function () {
+      document.querySelectorAll('audio').forEach(function (a) {
+        a.muted = false;
+        a.dataset.mbDone = '1';
+        a.play().catch(function () {});
+      });
+      o.remove();
+    });
+
+    document.body.appendChild(o);
+  }
+
+  function tick() {
+    document.querySelectorAll('audio').forEach(function (a) {
+      if (a.dataset.mbDone || a.dataset.mbTrying) return;
+
+      if (!a.paused) { a.dataset.mbDone = '1'; return; }
+
+      a.dataset.mbTrying = '1';
+      var p = a.play();
+
+      if (p && p.then) {
+        p.then(function () {
+          a.dataset.mbDone = '1';
+        }).catch(function () {
+          delete a.dataset.mbTrying;
+          showOverlay();          // browser blocked it: ask for one tap
+        });
+      }
+    });
+  }
+
+  setInterval(tick, 700);
+})();
+"""
+
+components.html(
+    "<script>"
+    "var d = window.parent.document;"
+    "if (!d.getElementById('mb-autoplay')) {"
+    "  var s = d.createElement('script');"
+    "  s.id = 'mb-autoplay';"
+    "  s.textContent = " + json.dumps(AUTOPLAY_JS) + ";"
+    "  d.body.appendChild(s);"
+    "}"
+    "</script>",
+    height=0
+)
+
+# ---------------- HEARTS BAR (TOP OF PAGE, LIVE TIMER) ----------------
+
+HEART_REGEN_SECONDS = 1800   # 30 minutes per heart
+
+
+@st.fragment(run_every="1s")
+def hearts_bar():
+    update_hearts()
+
+    hearts = st.session_state.hearts
+    last_lost = st.session_state.last_heart_lost
+
+    icons = "❤️" * hearts + "🖤" * (5 - hearts)
+
+    if hearts >= 5 or last_lost is None:
+        timer_text = "✨ All hearts full!"
+    else:
+        elapsed = (datetime.now() - last_lost).total_seconds()
+        remaining = max(
+            0, HEART_REGEN_SECONDS - (elapsed % HEART_REGEN_SECONDS)
+        )
+        mins, secs = divmod(int(remaining), 60)
+        timer_text = f"⏳ Next heart in {mins:02d}:{secs:02d}"
+
+    st.markdown(
+        f"""
+        <div style="
+            display:flex; justify-content:space-between; align-items:center;
+            background:rgba(25,12,60,.65);
+            border:1px solid rgba(255,157,230,.5);
+            border-radius:16px; padding:10px 20px; margin-bottom:10px;
+            box-shadow:0 0 20px rgba(168,85,247,.4);">
+            <div style="font-size:26px; letter-spacing:6px;">{icons}</div>
+            <div style="font-weight:600; font-size:16px;">{timer_text}</div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+hearts_bar()
 
 # ---------------- HOME PAGE ----------------
 
@@ -2077,7 +2534,10 @@ Use this exact structure:
                         player_answer = str(answer).strip().lower()
                         is_correct = player_answer in accepted_answers
 
+
                         st.session_state.game_answered = True
+
+                        old_level = st.session_state.level
 
                         if is_correct:
                             st.session_state.game_feedback = "correct"
@@ -2087,13 +2547,18 @@ Use this exact structure:
                             st.session_state.level = (
                                 st.session_state.xp // 100 + 1
                             )
+
+                            if st.session_state.level > old_level:
+                                queue_event("level_up")
                         else:
                             st.session_state.game_feedback = "incorrect"
                             st.session_state.wrong += 1
                             lose_heart()
+                            queue_event("heart_lost")
                         save_current_progress()
 
                         st.rerun()
+                        
 
             # ---------------- REVEAL RESULT ----------------
 
@@ -2139,6 +2604,7 @@ Use this exact structure:
                         key=f"complete_{st.session_state.game_round}"
                     ):
                         st.session_state.game_finished = True
+                        queue_event("quest_complete")
                         st.rerun()
 
     else:
@@ -2441,3 +2907,6 @@ save_current_progress()
 st.divider()
 
 st.caption("🕵️ MysteryBox AI | Every clue brings you closer to the truth.")
+
+
+show_pending_events()

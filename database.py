@@ -624,6 +624,66 @@ def delete_session(token):
     conn.commit()
     conn.close()    
 
+
+# ---------------- GOOGLE LOGIN ----------------
+
+def get_or_create_google_player(email, name, reserved=None):
+    """Returns the username for a Google account (creates it the first time).
+    Returns None if the account is the reserved admin account."""
+    conn = get_connection()
+    email = email.strip().lower()
+    reserved = (reserved or "").strip().lower()
+
+    try:
+        row = conn.execute(
+            "SELECT username FROM players WHERE LOWER(email) = ?", (email,)
+        ).fetchone()
+
+        if row:
+            if reserved and row["username"].lower() == reserved:
+                return None
+            return row["username"]
+
+        base = "".join(
+            ch for ch in (name or "") if ch.isalnum() or ch == " "
+        ).strip().replace(" ", "_")
+
+        if not base:
+            base = email.split("@")[0]
+
+        username = base
+        counter = 1
+
+        while (
+            conn.execute(
+                "SELECT 1 FROM players WHERE LOWER(username) = LOWER(?)",
+                (username,)
+            ).fetchone()
+            or (reserved and username.lower() == reserved)
+        ):
+            counter += 1
+            username = f"{base}{counter}"
+
+        now = datetime.now().isoformat()
+
+        conn.execute("""
+            INSERT INTO players
+            (username, email, password, hearts, xp, coins,
+             level, correct, wrong, hints_used, created_at,
+             terms_accepted_at)
+            VALUES (?, ?, ?, 5, 0, 50, 1, 0, 0, 0, ?, ?)
+        """, (
+            username, email,
+            hash_password(secrets.token_urlsafe(32)),
+            now, now
+        ))
+
+        conn.commit()
+        return username
+
+    finally:
+        conn.close()
+
 create_tables()
 create_review_table()
 create_sessions_table()
