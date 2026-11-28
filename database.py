@@ -27,6 +27,7 @@ def get_connection():
     conn = sqlite3.connect(DB_NAME, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL") 
     return conn
 
 
@@ -462,6 +463,11 @@ def create_review_table():
         )
     """)
 
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_reviews_username
+        ON reviews(username)
+    """)
+
     conn.commit()
     conn.close()
 
@@ -484,18 +490,99 @@ def add_review(username, rating, description):
     conn.close()
 
 
-def get_reviews():
+def get_reviews(limit=50):
     conn = get_connection()
 
     rows = conn.execute("""
-        SELECT username, rating, description, created_at
+        SELECT id, username, rating, description, created_at
         FROM reviews
         ORDER BY id DESC
-    """).fetchall()
+        LIMIT ?
+    """, (limit,)).fetchall()
 
     conn.close()
     return [dict(row) for row in rows]
 
+
+def get_user_review(username):
+    """Returns this player's latest review, or None."""
+    conn = get_connection()
+
+    row = conn.execute("""
+        SELECT id, username, rating, description, created_at
+        FROM reviews
+        WHERE username = ?
+        ORDER BY id DESC
+        LIMIT 1
+    """, (username,)).fetchone()
+
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_review(username, rating, description):
+    """One review per player: updates it if it exists, otherwise adds it."""
+    rating = max(1, min(5, int(rating)))
+    description = (description or "").strip()[:500]
+    now = datetime.now().isoformat()
+
+    conn = get_connection()
+
+    existing = conn.execute(
+        "SELECT id FROM reviews WHERE username = ? ORDER BY id DESC LIMIT 1",
+        (username,)
+    ).fetchone()
+
+    if existing:
+        conn.execute("""
+            UPDATE reviews
+            SET rating = ?, description = ?, created_at = ?
+            WHERE id = ?
+        """, (rating, description, now, existing["id"]))
+    else:
+        conn.execute("""
+            INSERT INTO reviews (username, rating, description, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (username, rating, description, now))
+
+    conn.commit()
+    conn.close()
+
+
+def get_review_summary():
+    """Average rating, total count and how many reviews per star."""
+    conn = get_connection()
+
+    rows = conn.execute("""
+        SELECT rating, COUNT(*) AS total
+        FROM reviews
+        GROUP BY rating
+    """).fetchall()
+
+    conn.close()
+
+    breakdown = {row["rating"]: row["total"] for row in rows}
+    count = sum(breakdown.values())
+    average = (
+        sum(r * n for r, n in breakdown.items()) / count
+        if count else 0
+    )
+
+    return {"average": average, "count": count, "breakdown": breakdown}
+
+
+def delete_review(review_id):
+    conn = get_connection()
+    conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+    conn.commit()
+    conn.close()
+
+
+def delete_user_review(username):
+    conn = get_connection()
+    conn.execute("DELETE FROM reviews WHERE username = ?", (username,))
+    conn.commit()
+    conn.close()
 
 
 
@@ -564,6 +651,7 @@ def delete_player(username):
 
     conn.execute("DELETE FROM login_activity WHERE username = ?", (username,))
     conn.execute("DELETE FROM sessions WHERE username = ?", (username,))
+    conn.execute("DELETE FROM reviews WHERE username = ?", (username,))
     conn.commit()
     conn.close()
 

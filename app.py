@@ -59,12 +59,16 @@ if not api_key:
     st.stop()
 
 
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
-    google_api_key=api_key,
-    temperature=0.8
-)
+@st.cache_resource(show_spinner=False)
+def get_llm(key):
+    return ChatGoogleGenerativeAI(
+        model="gemini-3.5-flash-lite",
+        google_api_key=key,
+        temperature=0.8
+    )
 
+
+llm = get_llm(api_key)
 
 # ---------------- USER AUTHENTICATION ----------------
 
@@ -865,6 +869,19 @@ def show_emoji_card(text, label=""):
     st.markdown(f"<div class='emoji-card'>{safe}</div>",
                 unsafe_allow_html=True)
 
+    
+
+@st.cache_resource(show_spinner=False)
+def load_music_bytes(path):
+    """Reads the 8 MB music file once, instead of on every click."""
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def star_text(n):
+    n = max(0, min(5, int(n)))
+    return "⭐" * n + "☆" * (5 - n)
+
 
 st.markdown("""
 <style>
@@ -1191,12 +1208,46 @@ div[role="radiogroup"] > label {
     margin-bottom: 8px;
     transition: all .25s ease;
 }
-div[role="radiogroup"] > label * { color: #ffffff !important; }
+
 div[role="radiogroup"] > label:hover {
     background: rgba(236, 72, 153, .35);
     box-shadow: 0 0 16px rgba(236, 72, 153, .6);
 }
+
+/* ---------- REVIEWS ---------- */
+.review-card {
+    background: rgba(25, 12, 60, .6);
+    border: 1px solid rgba(255, 157, 230, .4);
+    border-radius: 16px;
+    padding: 14px 18px;
+    margin: 10px 0 6px 0;
+}
+.review-head {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 16px;
+}
+.review-text { margin-top: 8px; line-height: 1.5; word-wrap: break-word; }
+.review-date { margin-top: 8px; font-size: 12px; color: #d3c4fa !important; }
+
+/* ---------- PHONES / TOUCH SCREENS: switch off heavy effects ---------- */
+@media (max-width: 768px), (pointer: coarse) {
+    .stApp, .stApp::before,
+    h1, h2, h3, h4, h5,
+    .hero-glass, .hero-glass::after {
+        animation: none !important;
+    }
+    .stApp::after { display: none !important; }
+    *, *::before, *::after {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+    }
+}
 </style>
+
+
 """, unsafe_allow_html=True)
 
 
@@ -1205,6 +1256,7 @@ div[role="radiogroup"] > label:hover {
 MAGIC_JS = """
 (function () {
   if (document.getElementById('mb-fx-style')) return;
+  if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return;
 
   var style = document.createElement('style');
   style.id = 'mb-fx-style';
@@ -1311,8 +1363,16 @@ html.mb-pointer-off .mb-ring {
 
   var pts = [];
 
-  function loop() {
+    function loop() {
+    if (document.documentElement.classList.contains('mb-pointer-off')) {
+      gx.clearRect(0, 0, W, H);
+      tx.clearRect(0, 0, W, H);
+      setTimeout(function () { requestAnimationFrame(loop); }, 500);
+      return;
+    }
     gx.clearRect(0, 0, W, H);
+
+
     for (var k = 0; k < flakes.length; k++) {
       var p = flakes[k];
       p.y += p.vy;
@@ -1421,10 +1481,14 @@ with st.sidebar:
         unsafe_allow_html=True
     )
 
-    me = db.get_player_details(st.session_state.current_user)
+    if "profile_pic" not in st.session_state:
+        me = db.get_player_details(st.session_state.current_user)
+        st.session_state.profile_pic = me.get("profile_pic") if me else None
 
-    if me and me.get("profile_pic"):
-        st.image(me["profile_pic"], width=110)
+    if st.session_state.profile_pic:
+        st.image(st.session_state.profile_pic, width=110)
+
+    
     else:
         st.markdown(
             "<div style='font-size:64px;text-align:center'>🕵️</div>",
@@ -1446,6 +1510,7 @@ with st.sidebar:
             db.update_profile_picture(
                 st.session_state.current_user, buf.getvalue()
             )
+            st.session_state.profile_pic = buf.getvalue()
             st.rerun()
 
         if st.button("🚪 Logout", use_container_width=True):
@@ -1500,7 +1565,7 @@ with st.sidebar:
 
             if audio_path.is_file():
                 st.audio(
-                    audio_path.read_bytes(),
+                    load_music_bytes(str(audio_path)),
                     format="audio/mp3",
                     loop=True,
                     autoplay=True
@@ -1577,7 +1642,8 @@ with st.sidebar:
         "🎮 Game Zone",
         "💬 Detective Chat",
         "🏆 My Dashboard",
-        "🏅 Leaderboard"
+        "🏅 Leaderboard",
+        "⭐ Ratings & Reviews"
     ]
 
     is_admin = (
@@ -1892,39 +1958,70 @@ components.html(
 HEART_REGEN_SECONDS = 1800   # 30 minutes per heart
 
 
-@st.fragment(run_every="1s")
+
 def hearts_bar():
+    """Hearts + countdown. The timer ticks in the browser, so the
+    app no longer reloads every second (this was the main lag)."""
     update_hearts()
 
     hearts = st.session_state.hearts
     last_lost = st.session_state.last_heart_lost
+    full = hearts >= 5 or last_lost is None
+
+    remaining = 0
+    if not full:
+        elapsed = (datetime.now() - last_lost).total_seconds()
+        remaining = int(max(
+            0, HEART_REGEN_SECONDS - (elapsed % HEART_REGEN_SECONDS)
+        ))
 
     icons = "❤️" * hearts + "🖤" * (5 - hearts)
 
-    if hearts >= 5 or last_lost is None:
-        timer_text = "✨ All hearts full!"
-    else:
-        elapsed = (datetime.now() - last_lost).total_seconds()
-        remaining = max(
-            0, HEART_REGEN_SECONDS - (elapsed % HEART_REGEN_SECONDS)
-        )
-        mins, secs = divmod(int(remaining), 60)
-        timer_text = f"⏳ Next heart in {mins:02d}:{secs:02d}"
-
-    st.markdown(
-        f"""
-        <div style="
-            display:flex; justify-content:space-between; align-items:center;
-            background:rgba(25,12,60,.65);
-            border:1px solid rgba(255,157,230,.5);
-            border-radius:16px; padding:10px 20px; margin-bottom:10px;
-            box-shadow:0 0 20px rgba(168,85,247,.4);">
-            <div style="font-size:26px; letter-spacing:6px;">{icons}</div>
-            <div style="font-weight:600; font-size:16px;">{timer_text}</div>
-        </div>
-        """,
-        unsafe_allow_html=True
+    bar_html = """
+<style>
+  body { margin: 0; background: transparent; }
+  .bar {
+    display: flex; justify-content: space-between; align-items: center;
+    height: 56px; box-sizing: border-box; padding: 0 18px;
+    background: rgba(25, 12, 60, .85);
+    border: 1px solid rgba(255, 157, 230, .5); border-radius: 16px;
+    font-family: Poppins, 'Segoe UI', sans-serif; color: #fff;
+  }
+  .icons { font-size: 24px; letter-spacing: 5px; }
+  .timer { font-weight: 600; font-size: 15px; }
+  @media (max-width: 480px) {
+    .bar { padding: 0 10px; }
+    .icons { font-size: 17px; letter-spacing: 2px; }
+    .timer { font-size: 12px; }
+  }
+</style>
+<div class="bar">
+  <div class="icons">__ICONS__</div>
+  <div class="timer" id="t"></div>
+</div>
+<script>
+  var left = __LEFT__, full = __FULL__;
+  var t = document.getElementById('t');
+  function show() {
+    if (full) { t.textContent = '✨ All hearts full!'; return; }
+    if (left <= 0) { t.textContent = '❤️ New heart ready!'; return; }
+    var m = Math.floor(left / 60), s = left % 60;
+    t.textContent = '⏳ Next heart in ' +
+      String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+    left--;
+    setTimeout(show, 1000);
+  }
+  show();
+</script>
+"""
+    bar_html = (
+        bar_html
+        .replace("__ICONS__", icons)
+        .replace("__LEFT__", str(remaining))
+        .replace("__FULL__", "true" if full else "false")
     )
+
+    components.html(bar_html, height=62)
 
 
 hearts_bar()
@@ -2753,9 +2850,9 @@ elif page == "🏆 My Dashboard":
 elif page == "🏅 Leaderboard":
 
     st.title("🏅 Detective Leaderboard")
-    st.caption("Top detectives ranked by XP. Updates automatically every 10 seconds.")
+    st.caption("Top detectives ranked by XP. Updates automatically every 30 seconds.")
 
-    @st.fragment(run_every="10s")
+    @st.fragment(run_every="30s")
     def show_leaderboard():
         board = db.get_leaderboard()
 
@@ -2809,6 +2906,114 @@ elif page == "🏅 Leaderboard":
             st.info("No other players to delete.")    
 
 
+
+# ---------------- RATINGS & REVIEWS ----------------
+
+elif page == "⭐ Ratings & Reviews":
+
+    st.title("⭐ Ratings & Reviews")
+    st.caption("Tell other detectives what you think of MysteryBox AI.")
+
+    username = st.session_state.current_user
+
+    if st.session_state.pop("review_message", None):
+        st.success("💖 Thank you! Your review has been saved.")
+
+    # ---------- SUMMARY ----------
+    summary = db.get_review_summary()
+    total_reviews = summary["count"]
+
+    col1, col2 = st.columns([1, 2])
+
+    with col1:
+        st.metric(
+            "Average rating",
+            f"{summary['average']:.1f} / 5" if total_reviews else "No ratings yet"
+        )
+        st.markdown(
+            f"<div style='font-size:26px'>"
+            f"{star_text(round(summary['average']))}</div>",
+            unsafe_allow_html=True
+        )
+        st.caption(f"Based on {total_reviews} review(s)")
+
+    with col2:
+        for stars in range(5, 0, -1):
+            n = summary["breakdown"].get(stars, 0)
+            share = n / total_reviews if total_reviews else 0
+            st.progress(share, text=f"{stars} ⭐  —  {n} review(s)")
+
+    st.divider()
+
+    # ---------- WRITE / EDIT YOUR REVIEW ----------
+    my_review = db.get_user_review(username)
+
+    st.subheader("✍️ Edit your review" if my_review else "✍️ Write a review")
+
+    with st.form("review_form"):
+
+        rating = st.select_slider(
+            "Your rating",
+            options=[1, 2, 3, 4, 5],
+            value=my_review["rating"] if my_review else 5,
+            format_func=lambda n: "⭐" * n
+        )
+
+        description = st.text_area(
+            "Your review",
+            value=(my_review["description"] or "") if my_review else "",
+            max_chars=500,
+            placeholder="What did you enjoy? What can be better?"
+        )
+
+        submitted = st.form_submit_button(
+            "📨 SAVE REVIEW", use_container_width=True
+        )
+
+    if submitted:
+        if len(description.strip()) < 3:
+            st.warning("Please write a few words about your experience.")
+        else:
+            db.save_review(username, rating, description)
+            st.session_state.review_message = True
+            st.rerun()
+
+    if my_review:
+        if st.button("🗑️ Delete my review", key="delete_my_review"):
+            db.delete_user_review(username)
+            st.rerun()
+
+    st.divider()
+
+    # ---------- ALL REVIEWS ----------
+    st.subheader("💬 What detectives are saying")
+
+    reviews = db.get_reviews(limit=50)
+
+    if not reviews:
+        st.info("No reviews yet. Be the first detective to leave one!")
+
+    for r in reviews:
+        name = escape(r["username"])
+        text = escape(r["description"] or "").replace("\n", "<br>")
+        date = (r["created_at"] or "")[:10]
+        you = " (you)" if r["username"] == username else ""
+
+        st.markdown(
+            "<div class='review-card'>"
+            "<div class='review-head'>"
+            f"<b>🕵️ {name}{you}</b><span>{star_text(r['rating'])}</span>"
+            "</div>"
+            f"<div class='review-text'>{text}</div>"
+            f"<div class='review-date'>{date}</div>"
+            "</div>",
+            unsafe_allow_html=True
+        )
+
+        if is_admin and r["username"] != username:
+            if st.button("🗑️ Delete review", key=f"admin_del_review_{r['id']}"):
+                db.delete_review(r["id"])
+                st.rerun()
 
 
 # ---------------- ADMIN PANEL ----------------
@@ -2900,8 +3105,14 @@ elif page == "🛡️ Admin Panel":
             st.caption("No hidden players.")
 
 
-db.update_last_activity(st.session_state.current_user)
-save_current_progress()
+# Save "last seen" at most once a minute instead of on every click.
+# (Progress is already saved whenever it changes.)
+now_ts = time.time()
+if now_ts - st.session_state.get("last_activity_saved", 0) > 60:
+    db.update_last_activity(st.session_state.current_user)
+    st.session_state.last_activity_saved = now_ts
+
+
 
 
 st.divider()
