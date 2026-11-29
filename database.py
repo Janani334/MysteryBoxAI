@@ -6,6 +6,7 @@ import os
 import json
 
 import secrets
+import base64
 from datetime import datetime, timedelta 
 
 
@@ -98,7 +99,9 @@ def create_tables():
         "last_heart_lost": "TEXT",
         "completed_levels": "INTEGER DEFAULT 0",
         "terms_accepted_at": "TEXT",
-        "hide_from_board": "INTEGER DEFAULT 0"
+        "hide_from_board": "INTEGER DEFAULT 0",
+        "gender": "TEXT DEFAULT 'Not mentioned'",
+        "gender_asked": "INTEGER DEFAULT 0"
     }
 
     for column, data_type in new_columns.items():
@@ -135,6 +138,9 @@ def create_tables():
             "ALTER TABLE login_activity ADD COLUMN email TEXT"
         )
 
+    if "logout_time" not in activity_columns:
+        cursor.execute("ALTER TABLE login_activity ADD COLUMN logout_time TEXT")
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS game_progress (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,13 +153,48 @@ def create_tables():
         )
     """)
 
+
+    progress_columns = {
+        row["name"]
+        for row in cursor.execute("PRAGMA table_info(game_progress)").fetchall()
+    }
+    if "game_meta" not in progress_columns:
+        cursor.execute("ALTER TABLE game_progress ADD COLUMN game_meta TEXT")
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS game_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            played_at TEXT,
+            category TEXT, topic TEXT, activity TEXT,
+            difficulty TEXT, cat_level INTEGER,
+            question TEXT, player_answer TEXT, correct_answer TEXT,
+            is_correct INTEGER, xp_earned INTEGER, hint_used INTEGER
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_history_user ON game_history(username)"
+    )
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS category_progress (
+            username TEXT NOT NULL,
+            category TEXT NOT NULL,
+            level INTEGER DEFAULT 1,
+            correct INTEGER DEFAULT 0,
+            wrong INTEGER DEFAULT 0,
+            updated_at TEXT,
+            PRIMARY KEY (username, category)
+        )
+    """)
+
     conn.commit()
     conn.close()
 
 
 # ---------------- PLAYER REGISTRATION ----------------
 
-def register_player(username, email, password):
+def register_player(username, email, password, gender="Not mentioned"):
     conn = get_connection()
 
     username = username.strip()
@@ -175,8 +216,8 @@ def register_player(username, email, password):
             INSERT INTO players
             (username, email, password, hearts, xp, coins,
              level, correct, wrong, hints_used, created_at,
-             terms_accepted_at)
-            VALUES (?, ?, ?, 5, 0, 50, 1, 0, 0, 0, ?, ?)
+             terms_accepted_at, gender, gender_asked)
+            VALUES (?, ?, ?, 5, 0, 50, 1, 0, 0, 0, ?, ?, ?, 1)
         """, (username, email, hash_password(password), now, now))
 
         conn.commit()
@@ -222,7 +263,8 @@ def get_player_details(username):
         SELECT id, username, email, hearts, xp, coins,
             level, correct, wrong, hints_used,
             created_at, profile_pic, last_heart_lost,
-            completed_levels
+            completed_levels, gender,
+            COALESCE(gender_asked, 0) AS gender_asked
         FROM players
         WHERE username = ?
     """, (username,)).fetchone()
@@ -290,25 +332,21 @@ def update_last_activity(username):
 
 
 def get_all_players():
-    """For a protected administrator dashboard."""
+    """For the admin dashboard."""
     conn = get_connection()
 
     rows = conn.execute("""
-        SELECT
-            p.username,
-            p.email,
-            p.level,
-            p.xp,
-            p.hearts,
-            p.correct,
-            p.wrong,
-            p.created_at,
-            COUNT(a.id) AS total_logins,
-            MAX(a.login_time) AS last_login
+        SELECT p.username, p.email, p.gender, p.created_at AS join_date,
+               p.level, p.xp, p.coins, p.hearts, p.correct, p.wrong,
+               ROUND(CASE WHEN p.correct + p.wrong > 0
+                     THEN 100.0 * p.correct / (p.correct + p.wrong)
+                     ELSE 0 END, 1) AS accuracy,
+               (SELECT COUNT(*) FROM login_activity a
+                WHERE a.username = p.username) AS total_logins,
+               (SELECT MAX(login_time) FROM login_activity a
+                WHERE a.username = p.username) AS last_login
         FROM players p
-        LEFT JOIN login_activity a
-            ON p.username = a.username
-        GROUP BY p.username
+        
         ORDER BY last_login DESC
     """).fetchall()
 
@@ -317,14 +355,20 @@ def get_all_players():
     return [dict(row) for row in rows]
 
 
-def get_login_history():
+def get_login_history(username=None):
     conn = get_connection()
-
-    rows = conn.execute("""
-        SELECT username, email, login_time, last_activity
+    sql = """
+        SELECT username, email, login_time, logout_time, last_activity,
+               ROUND((julianday(COALESCE(logout_time, last_activity))
+                      - julianday(login_time)) * 1440, 1) AS minutes
         FROM login_activity
-        ORDER BY id DESC
-    """).fetchall()
+    """
+    params = ()
+    if username:
+        sql += " WHERE username = ?"
+        params = (username,)
+    sql += " ORDER BY id DESC"
+    rows = conn.execute(sql, params).fetchall()
 
     conn.close()
 
@@ -378,52 +422,76 @@ def load_player_progress(username):
 
 # ---------------- GAME PROGRESS ----------------
 
-def save_game_progress(
-    username, questions, game_index,
-    game_answered, game_finished
-):
+def _pack_questions(questions):
+    """Photos are bytes; turn them into text so they can be saved."""
+    packed = []
+    for q in questions:
+        q = dict(q)
+        img = q.get("image_data")
+        if img and img.get("bytes"):
+            img = dict(img)
+            img["bytes_b64"] = base64.b64encode(img.pop("bytes")).decode()
+            q["image_data"] = img
+        packed.append(q)
+    return packed
+
+
+def _unpack_questions(questions):
+    for q in questions:
+        img = q.get("image_data")
+        if img and img.get("bytes_b64"):
+            img["bytes"] = base64.b64decode(img.pop("bytes_b64"))
+    return questions
+
+
+def save_game_progress(username, questions, game_index,
+                       game_answered, game_finished, meta=None):
     conn = get_connection()
 
     conn.execute("""
         INSERT OR REPLACE INTO game_progress
-        (username, game_questions, game_index,
-         game_answered, game_finished, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        (username, game_questions, game_index, game_answered,
+         game_finished, game_meta, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
     """, (
-        username,
-        json.dumps(questions),
-        game_index,
-        int(game_answered),
-        int(game_finished),
-        datetime.now().isoformat()
+        username, json.dumps(_pack_questions(questions)), game_index,
+        int(game_answered), int(game_finished),
+        json.dumps(meta or {}), datetime.now().isoformat()
     ))
-
+    
     conn.commit()
     conn.close()
 
 
 def load_game_progress(username):
     conn = get_connection()
-
-    result = conn.execute("""
-        SELECT game_questions, game_index,
-               game_answered, game_finished
-        FROM game_progress
-        WHERE username = ?
+    row = conn.execute("""
+        SELECT game_questions, game_index, game_answered,
+               game_finished, game_meta, updated_at
+        FROM game_progress WHERE username = ?
     """, (username,)).fetchone()
 
     conn.close()
 
-    if not result:
+    if not row:
         return None
 
-    return (
-        json.loads(result["game_questions"])
-        if result["game_questions"] else [],
-        result["game_index"],
-        bool(result["game_answered"]),
-        bool(result["game_finished"])
-    )
+    return {
+        "questions": _unpack_questions(json.loads(row["game_questions"]))
+                     if row["game_questions"] else [],
+        "index": row["game_index"] or 0,
+        "answered": bool(row["game_answered"]),
+        "finished": bool(row["game_finished"]),
+        "meta": json.loads(row["game_meta"]) if row["game_meta"] else {},
+        "updated_at": row["updated_at"],
+    }
+
+
+def clear_game_progress(username):
+    conn = get_connection()
+    conn.execute("DELETE FROM game_progress WHERE username = ?", (username,))
+    conn.commit()
+    conn.close()
 
  # ---------------- TERMS ACCEPTANCE ----------------
 
@@ -647,6 +715,8 @@ def delete_player(username):
     conn = get_connection()
 
     conn.execute("DELETE FROM players WHERE username = ?", (username,))
+    conn.execute("DELETE FROM game_history WHERE username = ?", (username,))
+    conn.execute("DELETE FROM category_progress WHERE username = ?", (username,))
     conn.execute("DELETE FROM game_progress WHERE username = ?", (username,))
 
     conn.execute("DELETE FROM login_activity WHERE username = ?", (username,))
@@ -772,9 +842,179 @@ def get_or_create_google_player(email, name, reserved=None):
     finally:
         conn.close()
 
+
+# ---------------- GENDER ----------------
+
+def set_gender(username, gender):
+    if gender not in ("Male", "Female", "Not mentioned"):
+        gender = "Not mentioned"
+    conn = get_connection()
+    conn.execute(
+        "UPDATE players SET gender = ?, gender_asked = 1 WHERE username = ?",
+        (gender, username)
+    )
+    conn.commit()
+    conn.close()
+
+
+# ---------------- LOGOUT / LAST SESSION ----------------
+
+def record_logout(username):
+    now = datetime.now().isoformat()
+    conn = get_connection()
+    conn.execute("""
+        UPDATE login_activity SET logout_time = ?, last_activity = ?
+        WHERE id = (SELECT MAX(id) FROM login_activity WHERE username = ?)
+    """, (now, now, username))
+    conn.commit()
+    conn.close()
+
+
+def get_last_session(username):
+    """The visit BEFORE the current one."""
+    conn = get_connection()
+    row = conn.execute("""
+        SELECT login_time, logout_time, last_activity
+        FROM login_activity WHERE username = ?
+        ORDER BY id DESC LIMIT 1 OFFSET 1
+    """, (username,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+# ---------------- GAME HISTORY ----------------
+
+def add_game_history(username, category, topic, activity, difficulty,
+                     cat_level, question, player_answer, correct_answer,
+                     is_correct, xp_earned, hint_used):
+    conn = get_connection()
+    conn.execute("""
+        INSERT INTO game_history
+        (username, played_at, category, topic, activity, difficulty,
+         cat_level, question, player_answer, correct_answer,
+         is_correct, xp_earned, hint_used)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        username, datetime.now().isoformat(), category, topic, activity,
+        difficulty, cat_level, question, player_answer, correct_answer,
+        int(bool(is_correct)), xp_earned, int(bool(hint_used))
+    ))
+    conn.commit()
+    conn.close()
+
+
+def get_game_history(username=None, search=None, start=None, end=None,
+                     category=None, correct=None, limit=5000):
+    sql = "SELECT * FROM game_history WHERE 1=1"
+    params = []
+    if username:
+        sql += " AND username = ?"
+        params.append(username)
+    if search:
+        sql += " AND LOWER(username) LIKE ?"
+        params.append(f"%{search.lower()}%")
+    if start:
+        sql += " AND DATE(played_at) >= ?"
+        params.append(str(start))
+    if end:
+        sql += " AND DATE(played_at) <= ?"
+        params.append(str(end))
+    if category:
+        sql += " AND category = ?"
+        params.append(category)
+    if correct is not None:
+        sql += " AND is_correct = ?"
+        params.append(1 if correct else 0)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+
+    conn = get_connection()
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+# ---------------- CATEGORY LEVELS (1–100) ----------------
+
+def get_category_levels(username):
+    conn = get_connection()
+    rows = conn.execute("""
+        SELECT category, level, correct, wrong, updated_at
+        FROM category_progress WHERE username = ?
+    """, (username,)).fetchall()
+    conn.close()
+    return {r["category"]: dict(r) for r in rows}
+
+
+def get_category_level(username, category):
+    conn = get_connection()
+    row = conn.execute("""
+        SELECT level FROM category_progress
+        WHERE username = ? AND category = ?
+    """, (username, category)).fetchone()
+    conn.close()
+    return row["level"] if row else 1
+
+
+def finish_category_round(username, category, correct, wrong, passed):
+    """Saves a finished round. Returns the category level after it."""
+    conn = get_connection()
+    conn.execute("""
+        INSERT INTO category_progress
+        (username, category, level, correct, wrong, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(username, category) DO UPDATE SET
+            level = MIN(100, level + ?),
+            correct = correct + excluded.correct,
+            wrong = wrong + excluded.wrong,
+            updated_at = excluded.updated_at
+    """, (
+        username, category, 2 if passed else 1, correct, wrong,
+        datetime.now().isoformat(), 1 if passed else 0
+    ))
+    conn.commit()
+    conn.close()
+    return get_category_level(username, category)
+
+
+# ---------------- BACKUPS ----------------
+
+def backup_database(keep=10):
+    """One automatic copy per day in a 'backups' folder."""
+    folder = os.path.join(os.path.dirname(DB_NAME), "backups")
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(
+        folder, f"mysterybox_{datetime.now():%Y-%m-%d}.db"
+    )
+    if not os.path.exists(target):
+        src = get_connection()
+        dst = sqlite3.connect(target)
+        src.backup(dst)
+        dst.close()
+        src.close()
+    files = sorted(f for f in os.listdir(folder) if f.endswith(".db"))
+    for old in files[:-keep]:
+        os.remove(os.path.join(folder, old))
+
+
+def database_bytes():
+    """A safe full copy of the database for download."""
+    tmp = DB_NAME + ".download"
+    src = get_connection()
+    dst = sqlite3.connect(tmp)
+    src.backup(dst)
+    dst.close()
+    src.close()
+    with open(tmp, "rb") as f:
+        data = f.read()
+    os.remove(tmp)
+    return data
+
+
 create_tables()
 create_review_table()
 create_sessions_table()
+backup_database()
 
 
 if __name__ == "__main__":

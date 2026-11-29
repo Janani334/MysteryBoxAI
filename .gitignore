@@ -1,23 +1,21 @@
+
+# ---- secrets (never upload) ----
 .env
 .streamlit/secrets.toml
+
+# ---- player data (never upload) ----
 mysterybox.db
 mysterybox.db-wal
 mysterybox.db-shm
-__pycache__/
+backups/
+*.csv
+
+# ---- old copies and notebooks ----
+app_backup.py
+app_old.py
+*.ipynb
 .ipynb_checkpoints/
 
-
-.env
-.streamlit/
-app_backup.py
-mysterybox.db
-mysterybox.db-wal
-mysterybox.db-shm
+# ---- system / editor files ----
 __pycache__/
 .vscode/
-
-
-.streamlit
-secrets.toml.example
-*.ipynb
-app_backup.py

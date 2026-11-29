@@ -4,6 +4,7 @@ import random
 import json
 import hmac
 import re
+import difflib
 import requests
 import pandas as pd
 
@@ -97,6 +98,29 @@ def load_user_progress(username):
             datetime.fromisoformat(last_heart)
             if last_heart else None
         )
+
+        # ---------- "Welcome back" info (the visit before this one) ----------
+        st.session_state.welcome_back = db.get_last_session(username)
+
+        # ---------- Restore an unfinished game (same question, same photo) ----------
+        saved = db.load_game_progress(username)
+        if saved and saved["questions"] and not saved["finished"]:
+            meta = saved["meta"]
+            st.session_state.game_questions = saved["questions"]
+            st.session_state.game_index = saved["index"]
+            st.session_state.game_answered = saved["answered"]
+            st.session_state.game_finished = False
+            st.session_state.game_feedback = meta.get("feedback", "")
+            st.session_state.game_hint_visible = meta.get("hint_visible", False)
+            st.session_state.game_category = meta.get("category", "")
+            st.session_state.game_topic = meta.get("topic", "")
+            st.session_state.game_activity = meta.get("activity", "")
+            st.session_state.game_difficulty = meta.get("difficulty", "Easy")
+            st.session_state.game_cat_level = meta.get("cat_level", 1)
+            st.session_state.round_correct = meta.get("round_correct", 0)
+            st.session_state.round_wrong = meta.get("round_wrong", 0)
+            st.session_state.game_round = meta.get("round", 0) + 1
+            st.session_state.resumed_game = True
 
 
 cookie_controller = CookieController()
@@ -192,9 +216,15 @@ if not st.session_state.current_user:
             new_password = st.text_input("Create Password", type="password")
             confirm_password = st.text_input("Confirm Password", type="password")
 
+            new_gender = st.radio(
+                "Gender (for your default avatar)",
+                ["Male", "Female", "Prefer not to say"],
+                horizontal=True
+            )
+
             with st.expander("📜 Terms and Conditions"):
 
-                
+
                 st.markdown("""
                 **MysteryBox AI – Terms and Conditions**
 
@@ -237,7 +267,9 @@ if not st.session_state.current_user:
             else:
 
                 success, message = db.register_player(
-                    new_username, new_email, new_password
+                    new_username, new_email, new_password,
+                    "Not mentioned" if new_gender == "Prefer not to say"
+                    else new_gender
                 )
 
                 if success:
@@ -309,7 +341,7 @@ if not st.session_state.current_user:
                 time.sleep(1)
                 st.rerun()
 
-    st.stop()                
+    st.stop()
 
 # ---------------- CATEGORY SYSTEM ----------------
 
@@ -383,7 +415,12 @@ defaults = {
     "game_category": "",
     "game_topic": "",
     "game_activity": "",
-     "game_round": 0
+     "game_round": 0,
+     "game_difficulty": "Easy",
+     "game_cat_level": 1,
+     "round_correct": 0,
+     "round_wrong": 0,
+     "level_result": None
 }
 
 
@@ -409,8 +446,325 @@ def save_current_progress():
         st.session_state.wrong,
         st.session_state.hints_used,
         last_heart.isoformat() if last_heart else None
-    )    
+    )
 
+
+# ---------------- LEVELS, RANKS, AVATARS, HELPERS ----------------
+
+LEVELS_PER_CATEGORY = 100
+PASS_MARK = 3          # correct answers out of 5 needed to pass a level
+HINT_COST = 10         # coins
+HEART_COST = 30        # coins
+
+
+def save_game_state():
+    """Saves the current game so it can resume after refresh/restart."""
+    username = st.session_state.get("current_user")
+    if not username:
+        return
+    db.save_game_progress(
+        username,
+        st.session_state.game_questions,
+        st.session_state.game_index,
+        st.session_state.game_answered,
+        st.session_state.game_finished,
+        meta={
+            "category": st.session_state.game_category,
+            "topic": st.session_state.game_topic,
+            "activity": st.session_state.game_activity,
+            "difficulty": st.session_state.game_difficulty,
+            "cat_level": st.session_state.game_cat_level,
+            "feedback": st.session_state.game_feedback,
+            "hint_visible": st.session_state.game_hint_visible,
+            "round_correct": st.session_state.round_correct,
+            "round_wrong": st.session_state.round_wrong,
+            "round": st.session_state.game_round,
+        }
+    )
+
+
+def level_band(level):
+    if level <= 33:
+        return "Easy"
+    if level <= 66:
+        return "Medium"
+    return "Hard"
+
+
+def rank_title(level):
+    if level >= 30:
+        return "👑 Master Detective"
+    if level >= 15:
+        return "🕵️ Detective"
+    if level >= 5:
+        return "🔎 Investigator"
+    return "🐣 Rookie"
+
+
+def answer_matches(player_answer, accepted, allow_typos):
+    """Exact match, or a small typo for typed answers."""
+    player_answer = " ".join(str(player_answer).lower().split())
+    for a in accepted:
+        a = " ".join(str(a).lower().split())
+        if not a:
+            continue
+        if player_answer == a:
+            return True
+        if (allow_typos and len(a) >= 4 and
+                difflib.SequenceMatcher(None, player_answer, a).ratio() >= 0.85):
+            return True
+    return False
+
+
+def avatar_html(username, gender, size=110):
+    """Boy for Male, girl for Female, first letter otherwise."""
+    if gender == "Male":
+        face, bg = "👦", "linear-gradient(135deg,#60a5fa,#22d3ee)"
+    elif gender == "Female":
+        face, bg = "👧", "linear-gradient(135deg,#f472b6,#c084fc)"
+    else:
+        letter = next((c for c in (username or "") if c.isalnum()), "?")
+        face, bg = escape(letter.upper()), "linear-gradient(135deg,#8e2de2,#ec4899)"
+    return (
+        f"<div style='width:{size}px;height:{size}px;margin:auto;"
+        f"border-radius:50%;background:{bg};display:flex;"
+        f"align-items:center;justify-content:center;"
+        f"font-size:{int(size * 0.55)}px;font-weight:700;color:#fff;"
+        f"border:3px solid #fff;box-shadow:0 0 18px rgba(236,72,153,.7)'>"
+        f"{face}</div>"
+    )
+
+
+LEVEL_MAP_HTML = """
+<style>
+html,body{margin:0;background:transparent;overflow:hidden;
+  font-family:Poppins,'Segoe UI',sans-serif;color:#fff}
+.wrap{max-width:420px;margin:0 auto;border-radius:22px;overflow:hidden;
+  background:linear-gradient(180deg,#2a0f4a 0%,#6b2a8f 45%,#f7a8d0 100%);
+  border:2px solid rgba(255,255,255,.55);box-shadow:0 0 24px rgba(236,72,153,.6)}
+.head{text-align:center;font-weight:700;font-size:16px;padding:10px 8px 0}
+.tip{text-align:center;font-size:11px;opacity:.8;padding:0 0 8px}
+svg{display:block;width:100%;height:auto}
+.cur{animation:pulse 1.1s ease-in-out infinite alternate;
+  transform-box:fill-box;transform-origin:center}
+@keyframes pulse{to{transform:scale(1.12)}}
+.bob{animation:bob .55s ease-in-out infinite alternate}
+@keyframes bob{to{transform:translateY(-6px)}}
+.spark{animation:fade .9s ease-out forwards;transform-box:fill-box}
+@keyframes fade{to{opacity:0;transform:translateY(-14px) scale(.4)}}
+</style>
+<div class="wrap">
+  <div class="head" id="head"></div>
+  <svg id="map" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div class="tip">Tap the chick 🐥</div>
+</div>
+<script>
+var D = __DATA__;
+var NS = 'http://www.w3.org/2000/svg';
+var W = 360, ROW = 64, n = D.levels.length, H = n * ROW + 40;
+var svg = document.getElementById('map');
+svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+document.getElementById('head').textContent = D.from
+  ? '🎉 Level ' + D.from + ' → Level ' + D.current + ' · ' + D.band
+  : '📍 Level ' + D.current + ' of ' + D.max + ' · ' + D.band;
+
+function el(tag, attrs, parent) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  (parent || svg).appendChild(e);
+  return e;
+}
+
+/* ---- colours and glow ---- */
+var defs = el('defs', {});
+function grad(id, a, b) {
+  var g = el('radialGradient', {id: id, cx: '35%', cy: '30%', r: '75%'}, defs);
+  el('stop', {offset: '0%', 'stop-color': a}, g);
+  el('stop', {offset: '100%', 'stop-color': b}, g);
+}
+grad('gDone', '#fff3a8', '#f59e0b');
+grad('gCur', '#ffd1ec', '#ec4899');
+grad('gLock', '#c4b5fd', '#5b3fa8');
+var glow = el('filter', {id: 'glow', x: '-60%', y: '-60%', width: '220%', height: '220%'}, defs);
+el('feGaussianBlur', {stdDeviation: '4', result: 'b'}, glow);
+var mg = el('feMerge', {}, glow);
+el('feMergeNode', {'in': 'b'}, mg);
+el('feMergeNode', {'in': 'SourceGraphic'}, mg);
+
+/* ---- zigzag positions (same level = same place every time) ---- */
+var P = {};
+D.levels.forEach(function (lv, i) {
+  P[lv] = {x: W / 2 + 110 * Math.sin(lv * 1.15), y: H - 32 - i * ROW};
+});
+
+/* ---- side decorations ---- */
+var deco = ['🍭', '🌸', '☁️', '⭐', '🍬', '🌈', '🧁'];
+for (var k = 0; k < 9; k++) {
+  var s = (D.levels[0] * 7 + k * 13) % 97;
+  var d = el('text', {
+    x: (k % 2 ? W - 22 - (s % 20) : 20 + (s % 20)),
+    y: 28 + k * (H - 50) / 9, 'font-size': 14 + (s % 9),
+    opacity: .6, 'text-anchor': 'middle'
+  });
+  d.textContent = deco[(s + k) % deco.length];
+}
+
+/* ---- the candy road (smooth curve through every level) ---- */
+var pts = D.levels.map(function (lv) { return P[lv]; });
+var all = [{x: pts[0].x, y: H + 20}].concat(pts, [{x: pts[n - 1].x, y: -20}]);
+var segs = [], dStr = 'M' + all[0].x + ' ' + all[0].y;
+for (var i = 0; i < all.length - 1; i++) {
+  var a = all[Math.max(0, i - 1)], b = all[i], c = all[i + 1],
+      e = all[Math.min(all.length - 1, i + 2)];
+  var cp = {c1x: b.x + (c.x - a.x) / 6, c1y: b.y + (c.y - a.y) / 6,
+            c2x: c.x - (e.x - b.x) / 6, c2y: c.y - (e.y - b.y) / 6};
+  segs.push({b: b, c: c, s: cp});
+  dStr += ' C' + cp.c1x + ' ' + cp.c1y + ' ' + cp.c2x + ' ' + cp.c2y + ' ' + c.x + ' ' + c.y;
+}
+el('path', {d: dStr, fill: 'none', stroke: 'rgba(0,0,0,.2)', 'stroke-width': 24,
+            'stroke-linecap': 'round', transform: 'translate(0,4)'});
+el('path', {d: dStr, fill: 'none', stroke: '#ffe3f2', 'stroke-width': 20, 'stroke-linecap': 'round'});
+el('path', {d: dStr, fill: 'none', stroke: '#ec4899', 'stroke-width': 20,
+            'stroke-dasharray': '7 9', opacity: .7});
+
+/* ---- level bubbles ---- */
+var nodes = {};
+function paint(lv, state) {
+  var nd = nodes[lv];
+  nd.c.setAttribute('fill', 'url(#' + (state === 'done' ? 'gDone' : state === 'cur' ? 'gCur' : 'gLock') + ')');
+  nd.g.setAttribute('class', state === 'cur' ? 'cur' : '');
+  if (state === 'cur') nd.c.setAttribute('filter', 'url(#glow)'); else nd.c.removeAttribute('filter');
+  nd.lock.textContent = state === 'lock' ? '🔒' : '';
+  nd.stars.textContent = state === 'done' ? '⭐⭐⭐' : '';
+}
+D.levels.forEach(function (lv) {
+  var p = P[lv], g = el('g', {});
+  el('circle', {cx: p.x, cy: p.y + 4, r: 22, fill: 'rgba(0,0,0,.25)'}, g);
+  var c = el('circle', {cx: p.x, cy: p.y, r: 22, stroke: '#fff', 'stroke-width': 3}, g);
+  var t = el('text', {x: p.x, y: p.y + 5, 'text-anchor': 'middle', 'font-size': lv >= 100 ? 12 : 15,
+                      'font-weight': 700, fill: '#fff'}, g);
+  t.textContent = lv;
+  var stars = el('text', {x: p.x, y: p.y + 36, 'text-anchor': 'middle', 'font-size': 10}, g);
+  var lock = el('text', {x: p.x + 16, y: p.y - 13, 'font-size': 12}, g);
+  if (lv === D.max) { var cr = el('text', {x: p.x, y: p.y - 26, 'text-anchor': 'middle', 'font-size': 18}, g); cr.textContent = '👑'; }
+  nodes[lv] = {g: g, c: c, stars: stars, lock: lock};
+  var state = lv < D.current ? 'done' : (lv === D.current ? 'cur' : 'lock');
+  if (D.from && lv === D.current) state = 'lock';      /* unlocks when the chick lands */
+  if (D.from && lv === D.from) state = 'cur';
+  paint(lv, state);
+});
+
+/* ---- chirp sound ---- */
+var AC = null;
+function chirp(delay) {
+  if (!D.sfx) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    var t = AC.currentTime + (delay || 0);
+    var o = AC.createOscillator(), g = AC.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(2000 + Math.random() * 600, t);
+    o.frequency.exponentialRampToValueAtTime(3400, t + .07);
+    o.frequency.exponentialRampToValueAtTime(2200, t + .12);
+    g.gain.setValueAtTime(.0001, t);
+    g.gain.exponentialRampToValueAtTime(.18, t + .01);
+    g.gain.exponentialRampToValueAtTime(.0001, t + .13);
+    o.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + .15);
+  } catch (err) {}
+}
+
+function sparkle(x, y, sym, size) {
+  var sp = el('text', {x: x, y: y, 'text-anchor': 'middle', 'font-size': size || 12, 'class': 'spark'});
+  sp.textContent = sym || '✨';
+  setTimeout(function () { sp.remove(); }, 950);
+}
+
+/* ---- the chick ---- */
+var birdG = el('g', {'class': 'bob'});
+var bird = el('text', {'text-anchor': 'middle', 'font-size': 32, style: 'cursor:pointer'}, birdG);
+bird.textContent = '🐥';
+function place(x, y) { bird.setAttribute('x', x); bird.setAttribute('y', y); }
+bird.addEventListener('click', function () {
+  chirp(0); chirp(.14);
+  sparkle(+bird.getAttribute('x'), +bird.getAttribute('y') - 20, '🎵', 14);
+});
+
+function cubic(sg, t) {
+  var u = 1 - t, s = sg.s, b = sg.b, c = sg.c;
+  return {x: u*u*u*b.x + 3*u*u*t*s.c1x + 3*u*t*t*s.c2x + t*t*t*c.x,
+          y: u*u*u*b.y + 3*u*u*t*s.c1y + 3*u*t*t*s.c2y + t*t*t*c.y};
+}
+
+function land() {
+  bird.removeAttribute('transform');
+  birdG.setAttribute('class', 'bob');
+  paint(D.from, 'done');
+  paint(D.current, 'cur');
+  var p = P[D.current];
+  ['⭐', '✨', '💖', '🌟', '✨', '⭐', '🎉', '✨'].forEach(function (sym, i) {
+    var ang = i / 8 * 6.283;
+    sparkle(p.x + Math.cos(ang) * 34, p.y + Math.sin(ang) * 34, sym, 14);
+  });
+  chirp(0); chirp(.15); chirp(.3);
+}
+
+if (D.from) {
+  var ji = D.levels.indexOf(D.from), ki = D.levels.indexOf(D.current);
+  var route = segs.slice(ji + 1, ki + 1);
+  var dur = 1700 * route.length, t0 = null, lastFx = 0;
+  birdG.setAttribute('class', '');
+  place(P[D.from].x, P[D.from].y - 24);
+  setTimeout(function () { requestAnimationFrame(fly); }, 600);
+  function fly(ts) {
+    if (!t0) t0 = ts;
+    var f = Math.min(1, (ts - t0) / dur);
+    var ez = f < .5 ? 2 * f * f : 1 - Math.pow(-2 * f + 2, 2) / 2;
+    var pos = ez * route.length, si = Math.min(route.length - 1, Math.floor(pos)), lt = pos - si;
+    if (f >= 1) { si = route.length - 1; lt = 1; }
+    var q = cubic(route[si], lt);
+    var y = q.y - 24 - Math.sin(lt * Math.PI) * 40;   /* flying arc */
+    place(q.x, y);
+    bird.setAttribute('transform', 'rotate(' + (Math.sin(ts / 55) * 14) + ' ' + q.x + ' ' + y + ')');
+    if (ts - lastFx > 220) { lastFx = ts; chirp(0); sparkle(q.x, y + 8); }
+    if (f < 1) requestAnimationFrame(fly); else land();
+  }
+} else {
+  place(P[D.current].x, P[D.current].y - 24);
+}
+</script>
+"""
+
+
+def level_map(current_level, from_level=None, band=None):
+    """Candy-style zigzag level path. A little chick flies from
+    from_level to current_level, or sits on the current level."""
+    current_level = max(1, min(LEVELS_PER_CATEGORY, int(current_level)))
+    start = max(1, min(current_level - 3, LEVELS_PER_CATEGORY - 6))
+    levels = list(range(start, min(LEVELS_PER_CATEGORY, start + 6) + 1))
+
+    if from_level not in levels or from_level == current_level:
+        from_level = None
+
+    data = {
+        "levels": levels,
+        "current": current_level,
+        "from": from_level,
+        "band": band or level_band(current_level),
+        "sfx": bool(st.session_state.get("sfx_enabled", True)),
+        "max": LEVELS_PER_CATEGORY,
+    }
+    height = int((len(levels) * 64 + 40) * 420 / 360) + 70
+    components.html(
+        LEVEL_MAP_HTML.replace("__DATA__", json.dumps(data)),
+        height=height
+    )
+
+
+def teddy_walk(old_level, new_level, band):
+    """Level-up animation (now the chick on the level map)."""
+    level_map(new_level, from_level=old_level, band=band)
 
 
 # ---------------- HEART REGENERATION ----------------
@@ -418,7 +772,7 @@ def save_current_progress():
 
 def update_hearts():
     last_lost = st.session_state.last_heart_lost
-    
+
     if last_lost is None:
         return
 
@@ -627,7 +981,7 @@ def parse_game_questions(content):
             "image", "emoji_scene", "find_difference"
         ]:
 
-        
+
             if len(q["options"]) < 2:
                 raise ValueError(
                     f"{q['question_type']} must have answer options."
@@ -869,7 +1223,7 @@ def show_emoji_card(text, label=""):
     st.markdown(f"<div class='emoji-card'>{safe}</div>",
                 unsafe_allow_html=True)
 
-    
+
 
 @st.cache_resource(show_spinner=False)
 def load_music_bytes(path):
@@ -1463,7 +1817,7 @@ html.mb-pointer-off .mb-ring {
   });
 })();
 """
-  
+
 
  # ---------------- SIDEBAR ----------------
 
@@ -1482,20 +1836,29 @@ with st.sidebar:
     )
 
     if "profile_pic" not in st.session_state:
-        me = db.get_player_details(st.session_state.current_user)
-        st.session_state.profile_pic = me.get("profile_pic") if me else None
+        me = db.get_player_details(st.session_state.current_user) or {}
+        st.session_state.profile_pic = me.get("profile_pic")
+        st.session_state.gender = me.get("gender") or "Not mentioned"
+        st.session_state.gender_asked = me.get("gender_asked", 0)
 
+    shown = False
     if st.session_state.profile_pic:
-        st.image(st.session_state.profile_pic, width=110)
+        try:
+            Image.open(BytesIO(st.session_state.profile_pic)).verify()
+            st.image(st.session_state.profile_pic, width=110)
+            shown = True
+        except Exception:
+            st.session_state.profile_pic = None   # broken picture: use avatar
 
-    
-    else:
+    if not shown:
         st.markdown(
-            "<div style='font-size:64px;text-align:center'>🕵️</div>",
+            avatar_html(st.session_state.current_user,
+                        st.session_state.get("gender", "Not mentioned")),
             unsafe_allow_html=True
         )
 
     st.markdown(f"**{st.session_state.current_user}**")
+    st.caption(f"🎖️ {rank_title(st.session_state.level)}")
 
     with st.expander("⚙️ Profile"):
         uploaded = st.file_uploader(
@@ -1513,7 +1876,28 @@ with st.sidebar:
             st.session_state.profile_pic = buf.getvalue()
             st.rerun()
 
+        gender_options = ["Male", "Female", "Not mentioned"]
+        current_gender = st.session_state.get("gender", "Not mentioned")
+        chosen_gender = st.selectbox(
+            "Gender (for default avatar)", gender_options,
+            index=gender_options.index(current_gender)
+            if current_gender in gender_options else 2,
+            key="gender_choice"
+        )
+        if st.button("💾 Save gender"):
+            db.set_gender(st.session_state.current_user, chosen_gender)
+            st.session_state.gender = chosen_gender
+            st.session_state.gender_asked = 1
+            st.rerun()
+
+        if st.session_state.profile_pic and st.button("🧹 Remove photo"):
+            db.update_profile_picture(st.session_state.current_user, None)
+            st.session_state.profile_pic = None
+            st.rerun()
+
         if st.button("🚪 Logout", use_container_width=True):
+
+            db.record_logout(st.session_state.current_user)
 
             db.delete_session(cookie_controller.get("mb_token"))
 
@@ -1534,8 +1918,8 @@ with st.sidebar:
                 st.logout()
             else:
                 st.rerun()
-        
-    
+
+
     st.divider()
 
     # ---------- BACKGROUND MUSIC SETTINGS ----------
@@ -1602,8 +1986,8 @@ with st.sidebar:
 
                 else:
                     st.warning("Please enter a valid URL.")
-                
-                
+
+
     else:
         st.caption("🔇 Background music is OFF")
 
@@ -1642,6 +2026,7 @@ with st.sidebar:
         "🎮 Game Zone",
         "💬 Detective Chat",
         "🏆 My Dashboard",
+        "📜 My History",
         "🏅 Leaderboard",
         "⭐ Ratings & Reviews"
     ]
@@ -1654,7 +2039,7 @@ with st.sidebar:
     if is_admin:
         menu_items.append("🛡️ Admin Panel")
 
- 
+
     saved_page = st.query_params.get("page")
     start_index = menu_items.index(saved_page) if saved_page in menu_items else 0
 
@@ -1662,7 +2047,7 @@ with st.sidebar:
     st.query_params["page"] = page
 
 
-    
+
 # ---------- APPLY MAGIC POINTER SETTINGS ----------
 
 components.html(
@@ -2026,6 +2411,25 @@ def hearts_bar():
 
 hearts_bar()
 
+
+# ---------------- ONE-TIME GENDER QUESTION (existing players) ----------------
+
+if not st.session_state.get("gender_asked"):
+    with st.container(border=True):
+        st.markdown("👋 **Quick question:** which avatar should we show for you?")
+        g1, g2, g3 = st.columns(3)
+        for col, label, value in (
+            (g1, "👦 Boy", "Male"),
+            (g2, "👧 Girl", "Female"),
+            (g3, "🔤 Use my first letter", "Not mentioned"),
+        ):
+            if col.button(label, key=f"pick_gender_{value}",
+                          use_container_width=True):
+                db.set_gender(st.session_state.current_user, value)
+                st.session_state.gender = value
+                st.session_state.gender_asked = 1
+                st.rerun()
+
 # ---------------- HOME PAGE ----------------
 
 
@@ -2034,6 +2438,35 @@ if page == "🏠 Home":
 
     st.title("🔍 Welcome to MysteryBox AI")
     st.subheader("Every mystery hides a secret. Every clue tells a story.")
+
+    # ---------- WELCOME BACK: where the player left off ----------
+    prev = st.session_state.get("welcome_back")
+    if prev:
+        seen = (prev.get("logout_time") or prev.get("last_activity")
+                or prev.get("login_time") or "")[:16].replace("T", " ")
+        st.success(f"👋 Welcome back, {st.session_state.current_user}! "
+                   f"Last seen: {seen}")
+
+        w1, w2, w3, w4 = st.columns(4)
+        w1.metric("🏅 Level", st.session_state.level)
+        w2.metric("⭐ XP", st.session_state.xp)
+        w3.metric("🪙 Coins", st.session_state.coins)
+        w4.metric("❤️ Hearts", st.session_state.hearts)
+
+        if st.session_state.game_questions and not st.session_state.game_finished:
+            st.info(
+                f"🎮 Unfinished case: {st.session_state.game_category} · "
+                f"{st.session_state.game_topic}, question "
+                f"{st.session_state.game_index + 1} of "
+                f"{len(st.session_state.game_questions)}. "
+                "Open 🎮 Game Zone to continue."
+            )
+
+        my_levels = db.get_category_levels(st.session_state.current_user)
+        if my_levels:
+            top = sorted(my_levels.values(), key=lambda r: -r["level"])[:3]
+            st.caption("🗺️ Your best categories: " + " · ".join(
+                f"{r['category']} Lv {r['level']}" for r in top))
 
 
     st.markdown("""
@@ -2161,8 +2594,12 @@ elif page == "📁 Mystery Cases":
             """
 
 
-            st.session_state.current_case = generate_content(prompt)
-            st.session_state.chat_history = []
+            try:
+                st.session_state.current_case = generate_content(prompt)
+                st.session_state.chat_history = []
+            except Exception:
+                st.error("🕵️ The detective AI is busy right now. "
+                         "Please wait a few seconds and try again.")
 
 
     if st.session_state.current_case:
@@ -2186,7 +2623,7 @@ elif page == "🎮 Game Zone":
     st.title("🎮 MysteryBox Game Zone")
     st.write("Choose your category and solve five interactive questions!")
 
-    
+
     # ---------------- GAME SETTINGS ----------------
 
 
@@ -2219,11 +2656,25 @@ elif page == "🎮 Game Zone":
     )
 
 
-    game_difficulty = st.selectbox(
-        "Difficulty Level",
-        ["Easy", "Medium", "Hard"],
-        key="game_difficulty_choice"
+    # ---------- CATEGORY LEVEL (1–100) decides the difficulty ----------
+    cat_level = db.get_category_level(
+        st.session_state.current_user, selected_category
     )
+    game_difficulty = level_band(cat_level)
+
+    st.markdown(
+        f"#### 🗺️ Level {cat_level} / {LEVELS_PER_CATEGORY} · {game_difficulty}"
+    )
+    st.progress(
+        cat_level / LEVELS_PER_CATEGORY,
+        text=f"Get {PASS_MARK} of 5 correct to unlock Level {cat_level + 1}"
+        if cat_level < LEVELS_PER_CATEGORY else "👑 Category mastered!"
+    )
+    st.caption("Levels 1–33 Easy · 34–66 Medium · 67–100 Hard")
+
+    with st.expander("🗺️ My level map",
+    expanded=not st.session_state.game_questions):
+        level_map(cat_level)
 
 
     # ---------------- GENERATE CHALLENGE ----------------
@@ -2255,6 +2706,7 @@ Topic: {selected_topic}
 Activity: {selected_activity}
 Age group: {selected_age}
 Difficulty: {game_difficulty}
+Category level: {cat_level} of 100 (make questions slightly harder as the level rises within this difficulty)
 
 
 
@@ -2289,7 +2741,7 @@ IMPORTANT RULES:
    - correct_answer must exactly match one option.
    - The player must select an option.
 
-   
+
 2. IMAGE (photo question):
    - image_search: 1-3 simple English words naming ONE concrete,
      photographable object, animal, place or person type
@@ -2315,8 +2767,8 @@ IMPORTANT RULES:
      identical except for ONE changed emoji.
    - Ask "Which row contains the difference?" with four options:
      ["Row 1", "Row 2", "Row 3", "No difference"].
-   - correct_answer must match one option exactly.   
-   
+   - correct_answer must match one option exactly.
+
 
 4. RIDDLE:
    - Give one clear riddle.
@@ -2399,7 +2851,7 @@ Use this exact structure:
                 questions = parse_game_questions(content)
 
 
-                
+
                 # Retrieve real images for image questions
                 for q in questions:
 
@@ -2442,12 +2894,26 @@ Use this exact structure:
 
                 st.session_state.game_round += 1
 
+                st.session_state.game_difficulty = game_difficulty
+                st.session_state.game_cat_level = cat_level
+                st.session_state.round_correct = 0
+                st.session_state.round_wrong = 0
+                st.session_state.level_result = None
+                save_game_state()
+
 
                 st.rerun()
 
 
             except Exception as e:
                 st.error(f"Could not generate the challenge: {e}")
+
+
+    if st.session_state.pop("resumed_game", False) and st.session_state.game_questions:
+        st.info(
+            f"▶️ Welcome back! Continuing your saved case: "
+            f"{st.session_state.game_category} · {st.session_state.game_topic}"
+        )
 
 
     # ---------------- COMPLETION SCREEN ----------------
@@ -2460,16 +2926,16 @@ Use this exact structure:
         st.success("🏆 Investigation Completed!")
 
 
-        st.write(
-            f"Correct answers in your account: "
-            f"{st.session_state.correct}"
-        )
-
-
-        st.write(
-            f"Incorrect answers in your account: "
-            f"{st.session_state.wrong}"
-        )
+        result = st.session_state.get("level_result")
+        if result:
+            st.write(f"This round: **{result['score']} / 5** correct")
+            if result["passed"] and result["new"] > result["old"]:
+                teddy_walk(result["old"], result["new"], level_band(result["new"]))
+            elif result["passed"]:
+                st.success("👑 You've mastered all 100 levels in this category!")
+            else:
+                st.warning(f"You need {PASS_MARK} correct answers to pass "
+                           f"Level {result['old']}. Try again!")
 
 
         if st.button("🔄 Play Another Challenge"):
@@ -2481,6 +2947,7 @@ Use this exact structure:
             st.session_state.game_feedback = ""
             st.session_state.game_hint_visible = False
             st.session_state.game_finished = False
+            st.session_state.level_result = None
 
 
             st.rerun()
@@ -2539,6 +3006,7 @@ Use this exact structure:
                                  key=f"retry_image_{st.session_state.game_round}_{index}"):
                         q["image_data"] = find_image(
                             q.get("image_search", "") or q.get("question", ""))
+                        save_game_state()
                         st.rerun()
 
             elif question_type == "emoji_scene":
@@ -2584,19 +3052,24 @@ Use this exact structure:
                         placeholder="Type your answer here..."
                     )
 
-                               
-                # ---------------- HINT ----------------
 
-                if st.button(
-                    "💡 Reveal Hint",
-                    key=f"hint_{st.session_state.game_round}_{index}"
-                ):
-                    if not st.session_state.game_hint_visible:
-                        st.session_state.game_hint_visible = True
-                        st.session_state.hints_used += 1
-                        save_current_progress()
+                # ---------------- HINT (costs coins) ----------------
 
-                if st.session_state.game_hint_visible:
+                if not st.session_state.game_hint_visible:
+                    if st.button(
+                        f"💡 Buy Hint ({HINT_COST} 🪙)",
+                        key=f"hint_{st.session_state.game_round}_{index}"
+                    ):
+                        if st.session_state.coins >= HINT_COST:
+                            st.session_state.coins -= HINT_COST
+                            st.session_state.game_hint_visible = True
+                            st.session_state.hints_used += 1
+                            save_current_progress()
+                            save_game_state()
+                            st.rerun()
+                        else:
+                            st.warning("Not enough coins for a hint.")
+                else:
                     st.info(f"💡 Hint: {q.get('hint', 'No hint available.')}")
 
 
@@ -2618,19 +3091,16 @@ Use this exact structure:
                         )
 
                     else:
-                        correct_answer = str(
-                            q.get("correct_answer", "")
-                        ).strip().lower()
+                        accepted = [str(a) for a in q.get("accepted_answers", [])]
+                        accepted.append(str(q.get("correct_answer", "")))
 
-                        accepted_answers = [
-                            str(a).strip().lower()
-                            for a in q.get("accepted_answers", [])
+                        typed_question = question_type not in [
+                            "mcq", "true_false", "spot_odd",
+                            "image", "emoji_scene", "find_difference"
                         ]
-                        accepted_answers.append(correct_answer)
-
-                        player_answer = str(answer).strip().lower()
-                        is_correct = player_answer in accepted_answers
-
+                        is_correct = answer_matches(
+                            answer, accepted, allow_typos=typed_question
+                        )
 
                         st.session_state.game_answered = True
 
@@ -2641,6 +3111,7 @@ Use this exact structure:
                             st.session_state.correct += 1
                             st.session_state.xp += 20
                             st.session_state.coins += 10
+                            st.session_state.round_correct += 1
                             st.session_state.level = (
                                 st.session_state.xp // 100 + 1
                             )
@@ -2650,12 +3121,30 @@ Use this exact structure:
                         else:
                             st.session_state.game_feedback = "incorrect"
                             st.session_state.wrong += 1
+                            st.session_state.round_wrong += 1
                             lose_heart()
                             queue_event("heart_lost")
+
                         save_current_progress()
 
+                        db.add_game_history(
+                            st.session_state.current_user,
+                            category=st.session_state.game_category,
+                            topic=st.session_state.game_topic,
+                            activity=st.session_state.game_activity,
+                            difficulty=st.session_state.game_difficulty,
+                            cat_level=st.session_state.game_cat_level,
+                            question=q.get("question", ""),
+                            player_answer=str(answer),
+                            correct_answer=str(q.get("correct_answer", "")),
+                            is_correct=is_correct,
+                            xp_earned=20 if is_correct else 0,
+                            hint_used=st.session_state.game_hint_visible
+                        )
+
+                        save_game_state()
                         st.rerun()
-                        
+
 
             # ---------------- REVEAL RESULT ----------------
 
@@ -2691,6 +3180,7 @@ Use this exact structure:
                         st.session_state.game_answered = False
                         st.session_state.game_feedback = ""
                         st.session_state.game_hint_visible = False
+                        save_game_state()
                         st.rerun()
 
                 else:
@@ -2701,6 +3191,20 @@ Use this exact structure:
                         key=f"complete_{st.session_state.game_round}"
                     ):
                         st.session_state.game_finished = True
+                        passed = st.session_state.round_correct >= PASS_MARK
+                        old_cat = st.session_state.game_cat_level
+                        new_cat = db.finish_category_round(
+                            st.session_state.current_user,
+                            st.session_state.game_category,
+                            st.session_state.round_correct,
+                            st.session_state.round_wrong,
+                            passed
+                        )
+                        st.session_state.level_result = {
+                            "passed": passed, "old": old_cat, "new": new_cat,
+                            "score": st.session_state.round_correct
+                        }
+                        db.clear_game_progress(st.session_state.current_user)
                         queue_event("quest_complete")
                         st.rerun()
 
@@ -2717,7 +3221,7 @@ Use this exact structure:
 
 elif page == "💬 Detective Chat":
 
-    
+
     st.title("💬 Ask the AI Detective")
 
 
@@ -2844,6 +3348,65 @@ elif page == "🏆 My Dashboard":
     st.write(f"Answer accuracy: {accuracy:.1f}%")
     st.write(f"Hints used: {st.session_state.hints_used}")
 
+    # ---------- RANK ----------
+    st.markdown(f"### 🎖️ Rank: {rank_title(st.session_state.level)}")
+    st.caption("Rookie → Investigator (Lv 5) → Detective (Lv 15) → Master Detective (Lv 30)")
+
+    # ---------- COIN SHOP ----------
+    st.markdown("### 🪙 Coin Shop")
+    if st.button(f"❤️ Refill 1 heart ({HEART_COST} 🪙)",
+                 disabled=st.session_state.hearts >= 5):
+        if st.session_state.coins >= HEART_COST:
+            st.session_state.coins -= HEART_COST
+            st.session_state.hearts += 1
+            if st.session_state.hearts >= 5:
+                st.session_state.last_heart_lost = None
+            save_current_progress()
+            st.rerun()
+        else:
+            st.warning("Not enough coins.")
+
+    # ---------- CATEGORY LEVELS ----------
+    st.markdown("### 🗺️ Category Levels")
+    my_levels = db.get_category_levels(st.session_state.current_user)
+    level_rows = []
+    for cat in categories:
+        lv = my_levels.get(cat, {}).get("level", 1)
+        level_rows.append({
+            "Category": cat,
+            "Level": f"{lv} / {LEVELS_PER_CATEGORY}",
+            "Difficulty": level_band(lv)
+        })
+    st.dataframe(pd.DataFrame(level_rows), hide_index=True,
+                 use_container_width=True)
+
+
+# ---------------- MY HISTORY ----------------
+
+elif page == "📜 My History":
+
+    st.title("📜 My Case History")
+    my_rows = db.get_game_history(username=st.session_state.current_user)
+
+    if not my_rows:
+        st.info("No games played yet. Visit 🎮 Game Zone to start!")
+    else:
+        hist = pd.DataFrame(my_rows)
+        hist["result"] = hist["is_correct"].map({1: "✅ Correct", 0: "❌ Wrong"})
+        hist["played_at"] = hist["played_at"].str[:16].str.replace("T", " ")
+
+        st.subheader("🎯 Accuracy by category (%)")
+        st.bar_chart(
+            hist.groupby("category")["is_correct"].mean().mul(100).round(1)
+        )
+
+        st.dataframe(
+            hist[["played_at", "category", "topic", "activity", "cat_level",
+                  "question", "player_answer", "correct_answer",
+                  "result", "xp_earned"]],
+            hide_index=True, use_container_width=True
+        )
+
 
 # ---------------- LEADERBOARD ----------------
 
@@ -2860,6 +3423,7 @@ elif page == "🏅 Leaderboard":
             {
                 "Rank": i,
                 "Detective": p["username"],
+                "Title": rank_title(p["level"]),
                 "Level": p["level"],
                 "XP": p["xp"],
                 "Correct": p["correct"],
@@ -2903,7 +3467,7 @@ elif page == "🏅 Leaderboard":
                 else:
                     st.warning("Tick the confirmation box first.")
         else:
-            st.info("No other players to delete.")    
+            st.info("No other players to delete.")
 
 
 
@@ -3026,53 +3590,158 @@ elif page == "🛡️ Admin Panel":
 
     st.title("🛡️ Admin Panel")
 
-    players_tab, history_tab, board_tab = st.tabs(
-        ["👥 Players", "🕒 Login History", "🏅 Leaderboard Control"]
-    )
+    def csv_button(df, name, key):
+        st.download_button(
+            f"📥 Download {name} (CSV / opens in Excel)",
+            df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"{name}_{datetime.now():%Y%m%d}.csv",
+            mime="text/csv", key=key
+        )
 
+    (players_tab, logins_tab, games_tab, detail_tab,
+     reviews_tab, board_tab, backup_tab) = st.tabs([
+        "👥 Players", "🕒 Logins", "🎮 Game History", "🔎 Player Detail",
+        "⭐ Reviews", "🏅 Leaderboard Control", "💾 Backup"
+    ])
+
+    # ---------- PLAYERS ----------
     with players_tab:
-        players = db.get_all_players()
-        st.metric("Total players", len(players))
-        st.dataframe(players, use_container_width=True)
+        pdf = pd.DataFrame(db.get_all_players())
+        st.metric("Total players", len(pdf))
+        q_name = st.text_input("🔍 Search name or Gmail", key="adm_p_search")
+        if q_name and not pdf.empty:
+            pdf = pdf[
+                pdf["username"].str.contains(q_name, case=False, na=False, regex=False)
+                | pdf["email"].fillna("").str.contains(q_name, case=False, regex=False)
+            ]
+        st.dataframe(pdf, use_container_width=True, hide_index=True)
+        csv_button(pdf, "players", "dl_players")
 
-    with history_tab:
-        history = db.get_login_history()
-        st.metric("Total logins", len(history))
-        st.dataframe(history, use_container_width=True)
-
-    with board_tab:
-        st.subheader("Remove a player from the leaderboard")
-
-        st.divider()
-        st.subheader("⚠️ Delete a player permanently")
-
-        all_names = [
-            p["username"] for p in db.get_all_players()
-            if p["username"].lower() != ADMIN_USERNAME
-        ]
-
-        if all_names:
-            to_delete = st.selectbox(
-                "Select player to delete", all_names, key="delete_choice"
-            )
-
-            confirm_text = st.text_input(
-                f"Type  {to_delete}  to confirm deletion",
-                key="delete_confirm"
-            )
-
-            if st.button("🗑️ DELETE PLAYER PERMANENTLY"):
-                if confirm_text.strip() == to_delete:
-                    db.delete_player(to_delete)
-                    st.toast(f"{to_delete} was deleted.")
-                    st.rerun()
-                else:
-                    st.error("The typed name does not match. Nothing was deleted.")
+    # ---------- LOGINS ----------
+    with logins_tab:
+        ldf = pd.DataFrame(db.get_login_history())
+        if ldf.empty:
+            st.info("No logins yet.")
         else:
-            st.info("No other players to delete.")
+            st.metric("Total logins", len(ldf))
+            l_name = st.text_input("🔍 Search player", key="adm_l_search")
+            if l_name:
+                ldf = ldf[ldf["username"].str.contains(
+                    l_name, case=False, na=False, regex=False)]
+            st.markdown("**Logins per player**")
+            st.dataframe(
+                ldf.groupby("username").size().rename("total_logins")
+                .reset_index().sort_values("total_logins", ascending=False),
+                hide_index=True, use_container_width=True
+            )
+            st.markdown("**All sessions** (minutes = session length)")
+            st.dataframe(ldf, hide_index=True, use_container_width=True)
+            csv_button(ldf, "login_history", "dl_logins")
 
+    # ---------- GAME HISTORY ----------
+    with games_tab:
+        f1, f2, f3, f4 = st.columns(4)
+        g_name = f1.text_input("Player name", key="adm_g_name")
+        g_dates = f2.date_input("Date range", value=[], key="adm_g_dates")
+        g_cat = f3.selectbox("Category", ["All"] + list(categories), key="adm_g_cat")
+        g_res = f4.selectbox("Result", ["All", "Correct", "Wrong"], key="adm_g_res")
+
+        g_start, g_end = (
+            (g_dates[0], g_dates[1])
+            if isinstance(g_dates, (list, tuple)) and len(g_dates) == 2
+            else (None, None)
+        )
+
+        gdf = pd.DataFrame(db.get_game_history(
+            search=g_name or None, start=g_start, end=g_end,
+            category=None if g_cat == "All" else g_cat,
+            correct=None if g_res == "All" else (g_res == "Correct")
+        ))
+        st.metric("Answers found", len(gdf))
+        st.dataframe(gdf, hide_index=True, use_container_width=True)
+        if not gdf.empty:
+            csv_button(gdf, "game_history", "dl_games")
+
+    # ---------- PLAYER DETAIL ----------
+    with detail_tab:
+        all_usernames = [p["username"] for p in db.get_all_players()]
+        who = st.selectbox("Choose a player", all_usernames, key="adm_detail")
+
+        if who:
+            p = db.get_player_details(who)
+            c1, c2 = st.columns([1, 3])
+            with c1:
+                try:
+                    Image.open(BytesIO(p["profile_pic"])).verify()
+                    st.image(p["profile_pic"], width=110)
+                except Exception:
+                    st.markdown(avatar_html(who, p.get("gender")),
+                                unsafe_allow_html=True)
+            with c2:
+                total = p["correct"] + p["wrong"]
+                st.markdown(
+                    f"**{who}** · {p.get('email') or '-'} · {p.get('gender')}  \n"
+                    f"Joined: {(p.get('created_at') or '')[:10]} · "
+                    f"{rank_title(p['level'])}"
+                )
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Level", p["level"])
+                m2.metric("XP", p["xp"])
+                m3.metric("Coins", p["coins"])
+                m4.metric("Hearts", p["hearts"])
+                m5.metric("Accuracy",
+                          f"{p['correct'] / total * 100:.0f}%" if total else "-")
+
+            st.markdown("#### 🗺️ Category levels")
+            st.dataframe(pd.DataFrame(list(db.get_category_levels(who).values())),
+                         hide_index=True, use_container_width=True)
+            st.markdown("#### 🕒 Logins")
+            st.dataframe(pd.DataFrame(db.get_login_history(who)),
+                         hide_index=True, use_container_width=True)
+            st.markdown("#### 🎮 Game history")
+            st.dataframe(pd.DataFrame(db.get_game_history(username=who)),
+                         hide_index=True, use_container_width=True)
+
+    # ---------- REVIEWS DASHBOARD ----------
+    with reviews_tab:
+        rdf = pd.DataFrame(db.get_reviews(limit=100000))
+        if rdf.empty:
+            st.info("No reviews yet.")
+        else:
+            rdf["group"] = rdf["rating"].apply(
+                lambda r: "😊 Positive" if r >= 4
+                else ("😐 Neutral" if r == 3 else "😞 Negative")
+            )
+            counts = rdf["group"].value_counts()
+            k = st.columns(4)
+            for col, g in zip(k, ["😊 Positive", "😐 Neutral", "😞 Negative"]):
+                n = int(counts.get(g, 0))
+                col.metric(g, n, f"{n / len(rdf) * 100:.0f}%", delta_color="off")
+            k[3].metric("Average", f"{rdf['rating'].mean():.1f} ★")
+
+            pick = st.selectbox(
+                "Show", ["All", "😊 Positive", "😐 Neutral", "😞 Negative"],
+                key="adm_rev_group"
+            )
+            view = rdf if pick == "All" else rdf[rdf["group"] == pick]
+
+            for r in view.itertuples():
+                with st.container(border=True):
+                    st.markdown(
+                        f"**{escape(r.username)}** · {star_text(r.rating)} · "
+                        f"{r.group} · {str(r.created_at)[:10]}"
+                    )
+                    st.write(r.description or "")
+                    if st.button("🗑️ Delete", key=f"adm_rev_{r.id}"):
+                        db.delete_review(r.id)
+                        st.rerun()
+
+            csv_button(view, "reviews", "dl_reviews")
+
+    # ---------- LEADERBOARD CONTROL (fixed heading order) ----------
+    with board_tab:
+        st.subheader("🚫 Remove a player from the leaderboard")
         visible = [p["username"] for p in db.get_leaderboard(1000)]
-
         if visible:
             chosen = st.selectbox("Select player", visible, key="hide_choice")
 
@@ -3084,17 +3753,13 @@ elif page == "🛡️ Admin Panel":
             st.info("No visible players on the leaderboard.")
 
         st.divider()
-        st.subheader("Hidden players")
-
+        st.subheader("♻️ Hidden players")
         hidden = db.get_hidden_players()
 
         if hidden:
-            restore = st.selectbox(
-                "Select player to restore",
-                [p["username"] for p in hidden],
-                key="restore_choice"
-            )
-
+            restore = st.selectbox("Select player to restore",
+                                   [p["username"] for p in hidden],
+                                   key="restore_choice")
             if st.button("♻️ Show on leaderboard again"):
                 db.set_leaderboard_hidden(restore, False)
                 st.toast(f"{restore} is back on the leaderboard.")
@@ -3103,6 +3768,39 @@ elif page == "🛡️ Admin Panel":
             st.dataframe(hidden, use_container_width=True, hide_index=True)
         else:
             st.caption("No hidden players.")
+
+        st.divider()
+        st.subheader("⚠️ Delete a player permanently")
+        all_names = [p["username"] for p in db.get_all_players()
+                     if p["username"].lower() != ADMIN_USERNAME]
+        if all_names:
+            to_delete = st.selectbox("Select player to delete", all_names,
+                                     key="delete_choice")
+            confirm_text = st.text_input(f"Type  {to_delete}  to confirm deletion",
+                                         key="delete_confirm")
+            if st.button("🗑️ DELETE PLAYER PERMANENTLY"):
+                if confirm_text.strip() == to_delete:
+                    db.delete_player(to_delete)
+                    st.toast(f"{to_delete} was deleted.")
+                    st.rerun()
+                else:
+                    st.error("The typed name does not match. Nothing was deleted.")
+        else:
+            st.info("No other players to delete.")
+
+    # ---------- BACKUP ----------
+    with backup_tab:
+        st.caption("A copy is also saved automatically every day in the "
+                   "'backups' folder next to mysterybox.db (last 10 days kept).")
+        if st.button("📦 Prepare full backup"):
+            st.session_state.backup_bytes = db.database_bytes()
+        if st.session_state.get("backup_bytes"):
+            st.download_button(
+                "💾 Download mysterybox backup (.db)",
+                st.session_state.backup_bytes,
+                file_name=f"mysterybox_backup_{datetime.now():%Y%m%d_%H%M}.db",
+                mime="application/octet-stream"
+            )
 
 
 # Save "last seen" at most once a minute instead of on every click.
