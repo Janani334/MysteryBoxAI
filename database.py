@@ -218,15 +218,16 @@ def register_player(username, email, password, gender="Not mentioned"):
              level, correct, wrong, hints_used, created_at,
              terms_accepted_at, gender, gender_asked)
             VALUES (?, ?, ?, 5, 0, 50, 1, 0, 0, 0, ?, ?, ?, 1)
-        """, (username, email, hash_password(password), now, now))
+        """, (username, email, hash_password(password), now, now, gender))
 
         conn.commit()
         return True, "Registration successful!"
 
     except sqlite3.IntegrityError as e:
         print("REGISTER ERROR:", e)          # shows in your terminal
-        return False, f"Registration failed: {e}"
+        
 
+        return False, f"Registration failed: {e}"
     # except sqlite3.IntegrityError:
     #     return False, "Username or email already exists."
 

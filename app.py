@@ -11,6 +11,11 @@ import pandas as pd
 
 import streamlit as st
 import database as db
+
+if not hasattr(db, "get_last_session"):
+    import importlib
+    db = importlib.reload(db)
+
 import streamlit.components.v1 as components
 
 
