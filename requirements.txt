@@ -6,3 +6,5 @@ python-dotenv
 streamlit-cookies-controller
 langchain-core
 langchain-google-genai
+
+psycopg2-binary

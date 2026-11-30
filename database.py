@@ -1,5 +1,5 @@
 
-import sqlite3
+
 import hashlib
 import hmac
 import os
@@ -7,29 +7,93 @@ import json
 
 import secrets
 import base64
-from datetime import datetime, timedelta 
+from datetime import datetime, timedelta
 
+import psycopg2
+import psycopg2.extras
+import psycopg2.pool
+from dotenv import load_dotenv
 
+# Data is saved in Supabase (online), so it is never deleted
+# when Streamlit Cloud restarts.
 
+load_dotenv(override=True)
 
-DB_NAME = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "mysterybox.db"
-)
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL is missing. Add it to .env (PC) "
+        "and to Streamlit Secrets (cloud)."
+    )
 
 
 # ---------------- DATABASE CONNECTION ----------------
 
+_pool = None
+
+
+def _get_pool():
+    global _pool
+    if _pool is None:
+        _pool = psycopg2.pool.ThreadedConnectionPool(
+            1, 10, DATABASE_URL, sslmode="require", connect_timeout=15
+        )
+    return _pool
+
+
+class _Conn:
+    """Works like the old sqlite connection (conn.execute, ?, row["name"])."""
+
+    def __init__(self):
+        self._raw = None
+        self._connect()
+
+    def _connect(self):
+        pool = _get_pool()
+        raw = pool.getconn()
+        if raw.closed:
+            pool.putconn(raw, close=True)
+            raw = pool.getconn()
+        raw.autocommit = True
+        self._raw = raw
+
+    def execute(self, sql, params=None):
+        sql = sql.replace("?", "%s")
+        params = tuple(params) if params else None
+        for attempt in (1, 2):
+            try:
+                cur = self._raw.cursor(
+                    cursor_factory=psycopg2.extras.RealDictCursor
+                )
+                cur.execute(sql, params)
+                return cur
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                if attempt == 2:
+                    raise
+                _get_pool().putconn(self._raw, close=True)
+                self._connect()
+
+    def cursor(self):
+        return self
+
+    def commit(self):
+        pass
+
+    def close(self):
+        if self._raw is not None:
+            _get_pool().putconn(self._raw)
+            self._raw = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def get_connection():
-    
-
-    conn = sqlite3.connect(DB_NAME, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL") 
-    return conn
+    return _Conn()
 
 
 # ---------------- PASSWORD SECURITY ----------------
@@ -47,7 +111,7 @@ def verify_password(password, stored_password):
         salt_hex, hash_hex = stored_password.split(":")
         salt = bytes.fromhex(salt_hex)
 
-        # Supports both old and new accounts.
+
         for iterations in (310000, 100000):
             hashed = hashlib.pbkdf2_hmac(
                 "sha256", password.encode("utf-8"),
@@ -65,15 +129,16 @@ def verify_password(password, stored_password):
 
 # ---------------- DATABASE TABLES ----------------
 
-def create_tables():  
-    conn = get_connection()
-    cursor = conn.cursor()
+def create_tables():
 
-    cursor.execute("""
+
+    conn = get_connection()
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS players (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-               username TEXT UNIQUE NOT NULL,
+            id SERIAL PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
+            email TEXT,
             hearts INTEGER DEFAULT 5,
             xp INTEGER DEFAULT 0,
             coins INTEGER DEFAULT 50,
@@ -81,89 +146,50 @@ def create_tables():
             correct INTEGER DEFAULT 0,
             wrong INTEGER DEFAULT 0,
             hints_used INTEGER DEFAULT 0,
-            created_at TEXT
+            created_at TEXT,
+            profile_pic BYTEA,
+            last_heart_lost TEXT,
+            completed_levels INTEGER DEFAULT 0,
+            terms_accepted_at TEXT,
+            hide_from_board INTEGER DEFAULT 0,
+            gender TEXT DEFAULT 'Not mentioned',
+            gender_asked INTEGER DEFAULT 0
         )
     """)
 
-    # Add new columns without deleting existing player data.
-    existing_columns = {
-        row["name"]
-        for row in cursor.execute("PRAGMA table_info(players)").fetchall()
-    }
-
-    
-
-    new_columns = {
-        "email": "TEXT",
-        "profile_pic": "BLOB",
-        "last_heart_lost": "TEXT",
-        "completed_levels": "INTEGER DEFAULT 0",
-        "terms_accepted_at": "TEXT",
-        "hide_from_board": "INTEGER DEFAULT 0",
-        "gender": "TEXT DEFAULT 'Not mentioned'",
-        "gender_asked": "INTEGER DEFAULT 0"
-    }
-
-    for column, data_type in new_columns.items():
-        if column not in existing_columns:
-            cursor.execute(
-                f"ALTER TABLE players ADD COLUMN {column} {data_type}"
-            ) 
-
-
-    cursor.execute("""
+    conn.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS idx_players_email
         ON players(email)
         WHERE email IS NOT NULL
     """)
 
-    cursor.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS login_activity (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             username TEXT NOT NULL,
+            email TEXT,
             login_time TEXT,
-            last_activity TEXT
+            last_activity TEXT,
+            logout_time TEXT
         )
     """)
 
-    activity_columns = {
-        row["name"]
-        for row in cursor.execute(
-            "PRAGMA table_info(login_activity)"
-        ).fetchall()
-    }
-
-    if "email" not in activity_columns:
-        cursor.execute(
-            "ALTER TABLE login_activity ADD COLUMN email TEXT"
-        )
-
-    if "logout_time" not in activity_columns:
-        cursor.execute("ALTER TABLE login_activity ADD COLUMN logout_time TEXT")
-
-    cursor.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS game_progress (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             username TEXT UNIQUE NOT NULL,
             game_questions TEXT,
             game_index INTEGER DEFAULT 0,
             game_answered INTEGER DEFAULT 0,
             game_finished INTEGER DEFAULT 0,
+            game_meta TEXT,
             updated_at TEXT
         )
     """)
 
-
-    progress_columns = {
-        row["name"]
-        for row in cursor.execute("PRAGMA table_info(game_progress)").fetchall()
-    }
-    if "game_meta" not in progress_columns:
-        cursor.execute("ALTER TABLE game_progress ADD COLUMN game_meta TEXT")
-
-    cursor.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS game_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             username TEXT NOT NULL,
             played_at TEXT,
             category TEXT, topic TEXT, activity TEXT,
@@ -172,11 +198,11 @@ def create_tables():
             is_correct INTEGER, xp_earned INTEGER, hint_used INTEGER
         )
     """)
-    cursor.execute(
+    conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_history_user ON game_history(username)"
     )
 
-    cursor.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS category_progress (
             username TEXT NOT NULL,
             category TEXT NOT NULL,
@@ -188,7 +214,7 @@ def create_tables():
         )
     """)
 
-    conn.commit()
+
     conn.close()
 
 
@@ -220,20 +246,17 @@ def register_player(username, email, password, gender="Not mentioned"):
             VALUES (?, ?, ?, 5, 0, 50, 1, 0, 0, 0, ?, ?, ?, 1)
         """, (username, email, hash_password(password), now, now, gender))
 
-        conn.commit()
+
         return True, "Registration successful!"
 
-    except sqlite3.IntegrityError as e:
-        print("REGISTER ERROR:", e)          # shows in your terminal
-        
-
+    except psycopg2.IntegrityError as e:
+        print("REGISTER ERROR:", e)
         return False, f"Registration failed: {e}"
-    # except sqlite3.IntegrityError:
-    #     return False, "Username or email already exists."
+
 
     finally:
         conn.close()
-        
+
 
 # ---------------- EMAIL LOGIN ----------------
 
@@ -270,10 +293,15 @@ def get_player_details(username):
         WHERE username = ?
     """, (username,)).fetchone()
 
-    
     conn.close()
 
-    return dict(player) if player else None
+    if not player:
+        return None
+
+    player = dict(player)
+    if player.get("profile_pic") is not None:
+        player["profile_pic"] = bytes(player["profile_pic"])
+    return player
 
 
 def update_profile_picture(username, image_bytes):
@@ -285,7 +313,7 @@ def update_profile_picture(username, image_bytes):
         WHERE username = ?
     """, (image_bytes, username))
 
-    conn.commit()
+
     conn.close()
 
 
@@ -311,7 +339,7 @@ def record_login(username):
         now
     ))
 
-    conn.commit()
+
     conn.close()
 
 
@@ -328,7 +356,7 @@ def update_last_activity(username):
         )
     """, (datetime.now().isoformat(), username))
 
-    conn.commit()
+
     conn.close()
 
 
@@ -341,14 +369,13 @@ def get_all_players():
                p.level, p.xp, p.coins, p.hearts, p.correct, p.wrong,
                ROUND(CASE WHEN p.correct + p.wrong > 0
                      THEN 100.0 * p.correct / (p.correct + p.wrong)
-                     ELSE 0 END, 1) AS accuracy,
+                     ELSE 0 END, 1)::float AS accuracy,
                (SELECT COUNT(*) FROM login_activity a
                 WHERE a.username = p.username) AS total_logins,
                (SELECT MAX(login_time) FROM login_activity a
                 WHERE a.username = p.username) AS last_login
         FROM players p
-        
-        ORDER BY last_login DESC
+        ORDER BY last_login DESC NULLS LAST
     """).fetchall()
 
     conn.close()
@@ -360,8 +387,10 @@ def get_login_history(username=None):
     conn = get_connection()
     sql = """
         SELECT username, email, login_time, logout_time, last_activity,
-               ROUND((julianday(COALESCE(logout_time, last_activity))
-                      - julianday(login_time)) * 1440, 1) AS minutes
+               ROUND((EXTRACT(EPOCH FROM (
+                      COALESCE(logout_time, last_activity)::timestamp
+                      - login_time::timestamp)) / 60)::numeric, 1)::float
+               AS minutes
         FROM login_activity
     """
     params = ()
@@ -399,7 +428,7 @@ def save_player_progress(
         username
     ))
 
-    conn.commit()
+
     conn.close()
 
 
@@ -421,10 +450,10 @@ def load_player_progress(username):
     )
 
 
-# ---------------- GAME PROGRESS ----------------
+# ---------------- GAME PROGRESS (resume where you left) ----------------
 
 def _pack_questions(questions):
-    """Photos are bytes; turn them into text so they can be saved."""
+
     packed = []
     for q in questions:
         q = dict(q)
@@ -450,17 +479,24 @@ def save_game_progress(username, questions, game_index,
     conn = get_connection()
 
     conn.execute("""
-        INSERT OR REPLACE INTO game_progress
+        INSERT INTO game_progress
         (username, game_questions, game_index, game_answered,
          game_finished, game_meta, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (username) DO UPDATE SET
+            game_questions = EXCLUDED.game_questions,
+            game_index = EXCLUDED.game_index,
+            game_answered = EXCLUDED.game_answered,
+            game_finished = EXCLUDED.game_finished,
+            game_meta = EXCLUDED.game_meta,
+            updated_at = EXCLUDED.updated_at
     """, (
         username, json.dumps(_pack_questions(questions)), game_index,
         int(game_answered), int(game_finished),
         json.dumps(meta or {}), datetime.now().isoformat()
     ))
+
     
-    conn.commit()
     conn.close()
 
 
@@ -471,7 +507,7 @@ def load_game_progress(username):
                game_finished, game_meta, updated_at
         FROM game_progress WHERE username = ?
     """, (username,)).fetchone()
-
+    
     conn.close()
 
     if not row:
@@ -490,32 +526,25 @@ def load_game_progress(username):
 
 def clear_game_progress(username):
     conn = get_connection()
+    
     conn.execute("DELETE FROM game_progress WHERE username = ?", (username,))
-    conn.commit()
+    
     conn.close()
 
- # ---------------- TERMS ACCEPTANCE ----------------
 
-def ensure_terms_column(conn):
-    columns = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(players)").fetchall()
-    }
-    if "terms_accepted_at" not in columns:
-        conn.execute("ALTER TABLE players ADD COLUMN terms_accepted_at TEXT")
-        conn.commit()
-
-
+# ---------------- TERMS ACCEPTANCE ----------------
 def accept_terms(username):
+
     conn = get_connection()
-    ensure_terms_column(conn)
+
     conn.execute("""
         UPDATE players
         SET terms_accepted_at = ?
         WHERE username = ?
     """, (datetime.now().isoformat(), username))
-    conn.commit()
+
     conn.close()
+
 
 # ---------------- USER REVIEWS ----------------
 
@@ -524,7 +553,7 @@ def create_review_table():
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS reviews (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             username TEXT NOT NULL,
             rating INTEGER NOT NULL,
             description TEXT,
@@ -537,7 +566,7 @@ def create_review_table():
         ON reviews(username)
     """)
 
-    conn.commit()
+
     conn.close()
 
 
@@ -548,14 +577,7 @@ def add_review(username, rating, description):
         INSERT INTO reviews
         (username, rating, description, created_at)
         VALUES (?, ?, ?, ?)
-    """, (
-        username,
-        rating,
-        description.strip(),
-        datetime.now().isoformat()
-    ))
-
-    conn.commit()
+    """, (username, rating, description.strip(), datetime.now().isoformat()))
     conn.close()
 
 
@@ -574,9 +596,8 @@ def get_reviews(limit=50):
 
 
 def get_user_review(username):
-    """Returns this player's latest review, or None."""
+    
     conn = get_connection()
-
     row = conn.execute("""
         SELECT id, username, rating, description, created_at
         FROM reviews
@@ -590,7 +611,7 @@ def get_user_review(username):
 
 
 def save_review(username, rating, description):
-    """One review per player: updates it if it exists, otherwise adds it."""
+
     rating = max(1, min(5, int(rating)))
     description = (description or "").strip()[:500]
     now = datetime.now().isoformat()
@@ -614,12 +635,12 @@ def save_review(username, rating, description):
             VALUES (?, ?, ?, ?)
         """, (username, rating, description, now))
 
-    conn.commit()
+
     conn.close()
 
 
 def get_review_summary():
-    """Average rating, total count and how many reviews per star."""
+
     conn = get_connection()
 
     rows = conn.execute("""
@@ -643,17 +664,18 @@ def get_review_summary():
 def delete_review(review_id):
     conn = get_connection()
     conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
-    conn.commit()
+
     conn.close()
 
 
 def delete_user_review(username):
     conn = get_connection()
     conn.execute("DELETE FROM reviews WHERE username = ?", (username,))
-    conn.commit()
+
     conn.close()
 
 
+# ---------------- LEADERBOARD ----------------
 
 def get_leaderboard(limit=50):
     conn = get_connection()
@@ -673,13 +695,8 @@ def get_leaderboard(limit=50):
 
 def check_players():
     conn = get_connection()
-
-    print("Database path:", os.path.abspath(DB_NAME))
-
-    players = conn.execute(
-        "SELECT username, email FROM players"
-    ).fetchall()
-
+    print("Database: Supabase")
+    players = conn.execute("SELECT username, email FROM players").fetchall()
     for player in players:
         print(dict(player))
 
@@ -695,7 +712,7 @@ def set_leaderboard_hidden(username, hidden):
         WHERE username = ?
     """, (1 if hidden else 0, username))
 
-    conn.commit()
+
     conn.close()
 
 
@@ -712,6 +729,7 @@ def get_hidden_players():
     conn.close()
     return [dict(row) for row in rows]
 
+
 def delete_player(username):
     conn = get_connection()
 
@@ -723,9 +741,11 @@ def delete_player(username):
     conn.execute("DELETE FROM login_activity WHERE username = ?", (username,))
     conn.execute("DELETE FROM sessions WHERE username = ?", (username,))
     conn.execute("DELETE FROM reviews WHERE username = ?", (username,))
-    conn.commit()
+    
     conn.close()
 
+
+# ---------------- LOGIN SESSIONS (stay logged in) ----------------
 
 def create_sessions_table():
     conn = get_connection()
@@ -736,7 +756,7 @@ def create_sessions_table():
             expires_at TEXT NOT NULL
         )
     """)
-    conn.commit()
+    
     conn.close()
 
 
@@ -750,7 +770,7 @@ def create_session(username, days=30):
         "INSERT INTO sessions (token_hash, username, expires_at) VALUES (?, ?, ?)",
         (token_hash, username, expires)
     )
-    conn.commit()
+
     conn.close()
     return token
 
@@ -780,15 +800,13 @@ def delete_session(token):
     token_hash = hashlib.sha256(str(token).encode()).hexdigest()
     conn = get_connection()
     conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-    conn.commit()
-    conn.close()    
+    conn.close()
 
 
 # ---------------- GOOGLE LOGIN ----------------
 
 def get_or_create_google_player(email, name, reserved=None):
-    """Returns the username for a Google account (creates it the first time).
-    Returns None if the account is the reserved admin account."""
+
     conn = get_connection()
     email = email.strip().lower()
     reserved = (reserved or "").strip().lower()
@@ -837,7 +855,7 @@ def get_or_create_google_player(email, name, reserved=None):
             now, now
         ))
 
-        conn.commit()
+
         return username
 
     finally:
@@ -854,7 +872,7 @@ def set_gender(username, gender):
         "UPDATE players SET gender = ?, gender_asked = 1 WHERE username = ?",
         (gender, username)
     )
-    conn.commit()
+    
     conn.close()
 
 
@@ -867,12 +885,12 @@ def record_logout(username):
         UPDATE login_activity SET logout_time = ?, last_activity = ?
         WHERE id = (SELECT MAX(id) FROM login_activity WHERE username = ?)
     """, (now, now, username))
-    conn.commit()
+
     conn.close()
 
 
 def get_last_session(username):
-    """The visit BEFORE the current one."""
+
     conn = get_connection()
     row = conn.execute("""
         SELECT login_time, logout_time, last_activity
@@ -900,7 +918,7 @@ def add_game_history(username, category, topic, activity, difficulty,
         difficulty, cat_level, question, player_answer, correct_answer,
         int(bool(is_correct)), xp_earned, int(bool(hint_used))
     ))
-    conn.commit()
+
     conn.close()
 
 
@@ -915,10 +933,10 @@ def get_game_history(username=None, search=None, start=None, end=None,
         sql += " AND LOWER(username) LIKE ?"
         params.append(f"%{search.lower()}%")
     if start:
-        sql += " AND DATE(played_at) >= ?"
+        sql += " AND LEFT(played_at, 10) >= ?"
         params.append(str(start))
     if end:
-        sql += " AND DATE(played_at) <= ?"
+        sql += " AND LEFT(played_at, 10) <= ?"
         params.append(str(end))
     if category:
         sql += " AND category = ?"
@@ -958,66 +976,65 @@ def get_category_level(username, category):
 
 
 def finish_category_round(username, category, correct, wrong, passed):
-    """Saves a finished round. Returns the category level after it."""
+
     conn = get_connection()
     conn.execute("""
         INSERT INTO category_progress
         (username, category, level, correct, wrong, updated_at)
         VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(username, category) DO UPDATE SET
-            level = MIN(100, level + ?),
-            correct = correct + excluded.correct,
-            wrong = wrong + excluded.wrong,
-            updated_at = excluded.updated_at
+        ON CONFLICT (username, category) DO UPDATE SET
+            level = LEAST(100, category_progress.level + ?),
+            correct = category_progress.correct + EXCLUDED.correct,
+            wrong = category_progress.wrong + EXCLUDED.wrong,
+            updated_at = EXCLUDED.updated_at
     """, (
         username, category, 2 if passed else 1, correct, wrong,
         datetime.now().isoformat(), 1 if passed else 0
     ))
-    conn.commit()
+
     conn.close()
     return get_category_level(username, category)
 
 
-# ---------------- BACKUPS ----------------
+# ---------------- BACKUP (admin download) ----------------
 
-def backup_database(keep=10):
-    """One automatic copy per day in a 'backups' folder."""
-    folder = os.path.join(os.path.dirname(DB_NAME), "backups")
-    os.makedirs(folder, exist_ok=True)
-    target = os.path.join(
-        folder, f"mysterybox_{datetime.now():%Y-%m-%d}.db"
-    )
-    if not os.path.exists(target):
-        src = get_connection()
-        dst = sqlite3.connect(target)
-        src.backup(dst)
-        dst.close()
-        src.close()
-    files = sorted(f for f in os.listdir(folder) if f.endswith(".db"))
-    for old in files[:-keep]:
-        os.remove(os.path.join(folder, old))
+BACKUP_TABLES = (
+    "players", "login_activity", "game_progress", "game_history",
+    "category_progress", "reviews"
+)
 
 
 def database_bytes():
-    """A safe full copy of the database for download."""
-    tmp = DB_NAME + ".download"
-    src = get_connection()
-    dst = sqlite3.connect(tmp)
-    src.backup(dst)
-    dst.close()
-    src.close()
-    with open(tmp, "rb") as f:
-        data = f.read()
-    os.remove(tmp)
-    return data
+    conn = get_connection()
+    data = {}
+    for table in BACKUP_TABLES:
+        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        data[table] = [dict(r) for r in rows]
+    conn.close()
+
+    def convert(value):
+        if isinstance(value, (bytes, memoryview)):
+            return base64.b64encode(bytes(value)).decode()
+        return str(value)
+
+    return json.dumps(data, default=convert, indent=2).encode("utf-8")
+
+
+def lock_tables():
+    """Stops Supabase's public web API from reading your tables.
+    Your app still works normally."""
+    conn = get_connection()
+    for table in BACKUP_TABLES + ("sessions",):
+        conn.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+    conn.close()
 
 
 create_tables()
 create_review_table()
 create_sessions_table()
-backup_database()
+lock_tables()
 
 
 if __name__ == "__main__":
-    create_tables()
+
     check_players()

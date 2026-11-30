@@ -19,3 +19,10 @@ app_old.py
 # ---- system / editor files ----
 __pycache__/
 .vscode/
+
+
+.env
+.streamlit/secrets.toml
+mysterybox.db
+backups/
+__pycache__/
